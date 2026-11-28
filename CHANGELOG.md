@@ -3,7 +3,7 @@
 The notes of each version become its GitLab release notes: the release job takes the section
 whose heading starts with `## <version>`.
 
-## Unreleased
+## 0.51.0 — 2026-11-28
 
 For SolidCraft 0.51 (design format 74, drawing format 11). Designs saved by 0.42 to 0.51 read,
 edit and export as before; these follow what changed:
