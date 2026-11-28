@@ -93,27 +93,29 @@ impl<'a, D: Fn(&str) -> Option<&'a DesignInfo>, R: Fn(&str, &str) -> Option<Stri
             let Some(c) = info.components.iter().find(|c| c.id == o.component) else { continue };
             // A component placed inside itself (a damaged file) is counted once, not followed.
             let nested = c.id != parent;
-            match (c.metadata.bom_type(), walk) {
+            // The placement's own type (SolidCraft 0.51), else its component's.
+            let bom_type = o.bom_type(c);
+            match (bom_type, walk) {
                 (BomType::Reference, _) => {}
                 (BomType::Phantom, _) => {
                     if nested {
                         self.walk(file, info, c.id, times, walk);
                     }
                 }
-                (BomType::Purchased, _) => self.add(file, info, c, times),
+                (BomType::Purchased, _) => self.add(file, info, c, bom_type, times),
                 (_, Walk::Purchased) => {
                     if nested {
                         self.inside(file, info, c, times, Walk::Purchased);
                     }
                 }
                 (BomType::Inseparable, Walk::Listed) => {
-                    self.add(file, info, c, times);
+                    self.add(file, info, c, bom_type, times);
                     if nested {
                         self.inside(file, info, c, times, Walk::Purchased);
                     }
                 }
                 (BomType::Normal, Walk::Listed) => {
-                    self.add(file, info, c, times);
+                    self.add(file, info, c, bom_type, times);
                     if nested {
                         self.inside(file, info, c, times, Walk::Listed);
                     }
@@ -146,7 +148,8 @@ impl<'a, D: Fn(&str) -> Option<&'a DesignInfo>, R: Fn(&str, &str) -> Option<Stri
         }
     }
 
-    fn add(&mut self, file: &str, info: &'a DesignInfo, c: &Component, times: u32) {
+    /// Adds `times` placements of `c` counted as `bom_type` (a row's type is its first placement's).
+    fn add(&mut self, file: &str, info: &'a DesignInfo, c: &Component, bom_type: BomType, times: u32) {
         let holds = |d: &DesignInfo, id: u64| d.occurrences.iter().any(|o| o.parent == id && o.component != id);
         let own = &c.metadata;
         let text = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or_default().to_owned();
@@ -157,7 +160,7 @@ impl<'a, D: Fn(&str) -> Option<&'a DesignInfo>, R: Fn(&str, &str) -> Option<Stri
             part_number: text(&own.part_number),
             description: text(&own.description),
             revision: text(&own.revision),
-            bom_type: own.bom_type(),
+            bom_type,
             quantity: 0,
             assembly: holds(info, c.id),
             missing: false,
@@ -211,6 +214,46 @@ pub fn used(root: &str, links_of: impl Fn(&str) -> Option<Vec<String>>) -> Vec<S
     }
     seen.sort();
     seen
+}
+
+/// What *Pack and go* packs for `root`, `root` first: every design it uses ([`used`]); what the
+/// drawings of the packed designs draw, with what that uses, so they still draw it unpacked; and
+/// the files holding only drawings of packed designs (`only_drawings`: no model of their own),
+/// drawing nothing else, so a part's drawings go with it. `drawing_sources_of` gives the files a
+/// design's drawings draw, `drawn_in` the files holding a drawing of a design (vault paths).
+pub fn pack_list(
+    root: &str,
+    links_of: impl Fn(&str) -> Option<Vec<String>>,
+    drawing_sources_of: impl Fn(&str) -> Vec<String>,
+    drawn_in: impl Fn(&str) -> Vec<String>,
+    only_drawings: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut designs = vec![root.to_owned()];
+    designs.extend(used(root, &links_of));
+    let mut i = 0;
+    while i < designs.len() && designs.len() < MAX_PLACEMENTS {
+        for target in drawing_sources_of(&designs[i]) {
+            for file in std::iter::once(target.clone()).chain(used(&target, &links_of)) {
+                if !designs.contains(&file) {
+                    designs.push(file);
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut holders: Vec<String> = Vec::new();
+    for design in &designs {
+        for holder in drawn_in(design) {
+            if designs.contains(&holder) || holders.contains(&holder) || !only_drawings(&holder) {
+                continue;
+            }
+            if drawing_sources_of(&holder).iter().all(|s| designs.contains(s)) {
+                holders.push(holder);
+            }
+        }
+    }
+    designs.extend(holders);
+    designs
 }
 
 /// One field of a CSV file: quoted when it needs to be.
@@ -408,6 +451,59 @@ mod tests {
             lines("asm/bench.sc", |p| designs.get(p), resolve).into_iter().map(|l| (l.part_number, l.name, l.quantity, l.assembly)).collect();
         let want = [("BR-200", "bracket", 2, false), ("ISO 4762 M6x20", "SHCS M6x20", 1, false), ("PL-100", "plate", 2, false), ("SUB-300", "pair", 1, true)];
         assert_eq!(got, want.map(|(pn, n, q, a)| (pn.to_owned(), n.to_owned(), q, a)));
+    }
+
+    /// The assembly SolidCraft 0.51 saved (scformat's `tests/fixtures/sc051`): the plate placed
+    /// three times, the third counted as reference on its own (`occurrence.bom_type`).
+    /// SolidCraft's `assembly.bom` lists the plate twice, the bracket once and the screw once.
+    #[test]
+    fn a_placement_counts_as_its_own_type_as_solidcraft_051_counts_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/scformat/tests/fixtures/sc051");
+        let designs: HashMap<String, DesignInfo> =
+            ["parts/plate.sc", "parts/bracket.sc", "asm/bench.sc"].into_iter().map(|p| (p.to_owned(), scformat::read_file(root.join(p)).unwrap())).collect();
+        let resolve = |_: &str, link: &str| Some(link.trim_start_matches("../").to_owned());
+        let got: Vec<(String, u32, BomType)> =
+            lines("asm/bench.sc", |p| designs.get(p), resolve).into_iter().map(|l| (l.part_number, l.quantity, l.bom_type)).collect();
+        let want = [("BR-200", 1), ("ISO 4762 M6x20", 1), ("PL-100", 2)];
+        assert_eq!(got, want.map(|(pn, q)| (pn.to_owned(), q, BomType::Normal)));
+
+        // A placement bought, of a component made: its row says so.
+        let doc = json!({
+            "name": "Kit",
+            "components": [{"id": 1, "name": "Pin"}],
+            "occurrences": [{"id": 2, "component": 1, "bom_type": "purchased"}, {"id": 3, "component": 1, "bom_type": "reference"}, {"id": 4, "component": 1, "bom_type": 7}],
+        });
+        let kit = design(doc);
+        let got: Vec<(String, u32, BomType)> = lines("k", |_| Some(&kit), |_, l| Some(l.to_owned())).into_iter().map(|l| (l.name, l.quantity, l.bom_type)).collect();
+        assert_eq!(got, [("Pin".to_owned(), 2, BomType::Purchased)], "the reference placement isn't counted; a damaged type counts as the component's");
+    }
+
+    #[test]
+    fn packs_what_the_drawings_draw_and_the_files_holding_only_drawings_of_packed_designs() {
+        // The bench uses the plate; its own drawing draws the frame (which uses a bolt). The plate
+        // is drawn in plates-dwg (only drawings, of the plate: packed) and in mixed-dwg (only
+        // drawings, of the plate and a shelf: not packed), and in jig, a design of its own.
+        let links = links(&[("bench", &["plate"]), ("frame", &["bolt"]), ("plate", &[]), ("bolt", &[])]);
+        let sources = |p: &str| -> Vec<String> {
+            let s: &[&str] = match p {
+                "bench" => &["frame"],
+                "plates-dwg" => &["plate"],
+                "mixed-dwg" => &["plate", "shelf"],
+                "jig" => &["plate"],
+                _ => &[],
+            };
+            s.iter().map(|x| (*x).to_owned()).collect()
+        };
+        let drawn_in = |p: &str| -> Vec<String> {
+            let s: &[&str] = match p {
+                "plate" => &["jig", "mixed-dwg", "plates-dwg"],
+                "frame" => &["bench"],
+                _ => &[],
+            };
+            s.iter().map(|x| (*x).to_owned()).collect()
+        };
+        let only_drawings = |p: &str| p.ends_with("-dwg");
+        assert_eq!(pack_list("bench", links, sources, drawn_in, only_drawings), ["bench", "plate", "frame", "bolt", "plates-dwg"]);
     }
 
     #[test]

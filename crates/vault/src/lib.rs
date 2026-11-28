@@ -82,6 +82,32 @@ pub enum Error {
     Locked(String, String),
     #[error("vault store is damaged: {0}")]
     Corrupt(String),
+    #[error("{}", signed_message(.0))]
+    Signed(Vec<String>),
+}
+
+fn signed_message(paths: &[String]) -> String {
+    let (who, them, their) = if paths.len() == 1 { ("is", "it", "its signature") } else { ("are", "them", "their signatures") };
+    format!(
+        "{} {who} signed in SolidCraft, and the PDM can't sign: changing {them} here leaves {their} covering only the version before. \
+         Change {them} in SolidCraft and save signed, or choose to change {them} anyway",
+        paths.join(", ")
+    )
+}
+
+/// What the PDM may do to a design whose signature covers it (SolidCraft 0.51) when a change
+/// would leave the signature covering only the version before: only SolidCraft's desktop app
+/// signs, so the PDM can't sign the changed file again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Signed {
+    /// Change nothing; the call fails with [`Error::Signed`].
+    #[default]
+    Refuse,
+    /// Releasing: record the release without writing the revision into the file (the signature
+    /// keeps covering it). Anything else: as `Refuse`.
+    Keep,
+    /// Change it anyway: SolidCraft then shows the signature as not covering the file.
+    Unsign,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -147,6 +173,8 @@ pub struct Vault {
     author: Option<String>,
     /// Designs whose link fingerprints the last edits brought up to date ([`Vault::take_link_updates`]).
     link_updates: Vec<LinkUpdate>,
+    /// Signed designs whose link fingerprints the last edits left as they were ([`Vault::take_left_signed`]).
+    left_signed: Vec<String>,
 }
 
 impl Vault {
@@ -173,7 +201,7 @@ impl Vault {
         // Readers (the GUI's background scan, the CLI) don't block a writer, and vice versa.
         db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         migrate(&db)?;
-        Ok(Vault { store: Store::new(pdm.join("objects")), root, db, author: None, link_updates: Vec::new() })
+        Ok(Vault { store: Store::new(pdm.join("objects")), root, db, author: None, link_updates: Vec::new(), left_signed: Vec::new() })
     }
 
     /// Opens the vault containing `path` (itself or the nearest folder above with `.pdm`).
@@ -371,8 +399,14 @@ impl Vault {
 
     /// Moves or renames a file inside the vault, keeping its history. For a design, the links
     /// that point at it from other designs, and its own relative links, are updated so they
-    /// still lead to the same files (see [`MoveReport`]).
+    /// still lead to the same files (see [`MoveReport`]). Refused, before anything moves, when a
+    /// design to update is signed as it is ([`Vault::rename_with`] can allow that).
     pub fn rename(&mut self, from: &str, to: &str) -> Result<MoveReport> {
+        self.rename_with(from, to, Signed::Refuse)
+    }
+
+    /// [`Vault::rename`], doing `signed` to the signed designs whose links it updates.
+    pub fn rename_with(&mut self, from: &str, to: &str, signed: Signed) -> Result<MoveReport> {
         check_path(to)?;
         let (src, dst) = (self.absolute(from), self.absolute(to));
         if !src.is_file() {
@@ -383,6 +417,12 @@ impl Vault {
         }
         // Worked out before the move, while every link still resolves.
         let plan = if is_design(&src) { self.link_changes(from, to)? } else { Vec::new() };
+        if signed != Signed::Unsign {
+            let in_the_way: Vec<String> = plan.iter().map(|c| c.design.clone()).filter(|d| self.signed_as_is(d)).collect();
+            if !in_the_way.is_empty() {
+                return Err(Error::Signed(in_the_way));
+            }
+        }
         let mut current = Vec::new();
         for change in &plan {
             current.push(self.is_current(&change.design)?);
@@ -395,7 +435,7 @@ impl Vault {
         self.db.execute("UPDATE documents SET path = ?2 WHERE path = ?1", params![from, to])?;
         self.db.execute("DELETE FROM stat_cache WHERE path = ?1", [from])?;
 
-        let mut report = MoveReport { to: to.to_owned(), updated: Vec::new(), failed: Vec::new() };
+        let mut report = MoveReport { to: to.to_owned(), updated: Vec::new(), failed: Vec::new(), left_signed: Vec::new() };
         let mut rewritten = Vec::new();
         for (change, was_current) in plan.into_iter().zip(current) {
             let path = if change.design == from { to.to_owned() } else { change.design.clone() };
@@ -432,6 +472,7 @@ impl Vault {
                 report.updated.push(update);
             }
         }
+        report.left_signed = std::mem::take(&mut self.left_signed);
         Ok(report)
     }
 
@@ -441,14 +482,31 @@ impl Vault {
         std::mem::take(&mut self.link_updates)
     }
 
+    /// The signed designs whose link fingerprints the edits since the last call left as they
+    /// were: bringing them up to date would leave their signatures covering only the version
+    /// before. SolidCraft shows those links as changed; *Update Links* there, saved signed, does it.
+    pub fn take_left_signed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.left_signed)
+    }
+
+    /// Whether the design at `path` carries a signature that covers it as it is (SolidCraft 0.51):
+    /// any change the PDM makes would leave it covering only the version before.
+    pub fn signed_as_is(&self, path: &str) -> bool {
+        scformat::read_file(self.absolute(path)).is_ok_and(|i| i.signed_as_is())
+    }
+
     /// After the PDM rewrote `path` (whose bytes hashed `old`) without changing its bodies (its
     /// properties, its revision, its link paths): every design whose link to it recorded `old` as
     /// the file's fingerprint (SolidCraft 0.41's `file_sha256`) records the new one, as
     /// SolidCraft's Update Links would, finding the bodies unchanged. Otherwise SolidCraft would
-    /// show the link as changed. That changes those designs too, so the designs linking to them
-    /// follow in turn. A link that already recorded another fingerprint (a real change since)
-    /// is left to show as changed; designs checked out by someone are left alone. A design
-    /// without unsaved changes gets a version that keeps its state, as after a move.
+    /// show the link as changed. As Update Links does since SolidCraft 0.51 (format 63), the
+    /// linked component takes the design's new properties too (a part number or revision the
+    /// assembly didn't change itself), so its bill of materials and drawings show them. That
+    /// changes those designs too, so the designs linking to them follow in turn. A link that
+    /// already recorded another fingerprint (a real change since) is left to show as changed;
+    /// designs checked out by someone are left alone, and so are designs signed as they are
+    /// ([`Vault::take_left_signed`]). A design without unsaved changes gets a version that keeps
+    /// its state, as after a move.
     fn refresh_fingerprints(&mut self, path: &str, old: &str, why: &str) -> Result<Vec<LinkUpdate>> {
         let mut updates: Vec<LinkUpdate> = Vec::new();
         let mut queue = vec![(path.to_owned(), old.to_owned())];
@@ -459,6 +517,11 @@ impl Vault {
             if new == old || !done.insert(target.clone()) {
                 continue;
             }
+            // Its design properties, as Update Links hands them to the components linked to it.
+            let properties = scformat::read_document(&bytes)
+                .ok()
+                .and_then(|doc| doc.get("metadata").and_then(serde_json::Value::as_object).cloned())
+                .unwrap_or_default();
             let target_abs = normalize(&self.absolute(&target));
             let mut files = Vec::new();
             find_designs(&self.root, &mut files)?;
@@ -478,11 +541,18 @@ impl Vault {
                 if stale.is_empty() {
                     continue;
                 }
+                if info.signed_as_is() {
+                    if !self.left_signed.contains(&design) {
+                        self.left_signed.push(design);
+                    }
+                    continue;
+                }
                 let was_current = self.is_current(&design)?;
                 let before = fs::read(&file)?;
                 let edited = scformat::edit_document(&before, |doc| {
                     for link in &stale {
                         link.set_file_sha256(doc, &new);
+                        link.inherit_metadata(doc, &properties);
                     }
                 })
                 .map_err(|e| Error::Corrupt(format!("{design}: {e}")))?;
@@ -508,12 +578,17 @@ impl Vault {
     /// Moves a file into `folder` ("" for the top level), keeping its name and history, and
     /// updating links like [`Vault::rename`].
     pub fn move_to_folder(&mut self, path: &str, folder: &str) -> Result<MoveReport> {
+        self.move_to_folder_with(path, folder, Signed::Refuse)
+    }
+
+    /// [`Vault::move_to_folder`], doing `signed` to the signed designs whose links it updates.
+    pub fn move_to_folder_with(&mut self, path: &str, folder: &str, signed: Signed) -> Result<MoveReport> {
         let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
         let to = if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
         if to == path {
-            return Ok(MoveReport { to, updated: Vec::new(), failed: Vec::new() });
+            return Ok(MoveReport { to, ..MoveReport::default() });
         }
-        self.rename(path, &to)
+        self.rename_with(path, &to, signed)
     }
 
     /// The link paths to change when the design `from` moves to `to`: in designs linking to it,
@@ -530,7 +605,8 @@ impl Vault {
             let dir = file.parent().unwrap_or(&self.root).to_path_buf();
             let new_dir = if is_moved { to_abs.parent().unwrap_or(&self.root).to_path_buf() } else { dir.clone() };
             let mut paths = Vec::new();
-            for link in &info.links {
+            // Its components' links, and the sources of the drawings it holds (SolidCraft 0.51).
+            for link in info.links.iter().chain(info.drawing_sources()) {
                 let stored = Path::new(&link.path);
                 let target = normalize(&dir.join(stored));
                 let points_at_moved = target == from_abs;
@@ -962,12 +1038,13 @@ pub const DESIGN_EXT: &str = "sc";
 /// all three stay in use.
 pub const DESIGN_EXTS: [&str; 3] = [DESIGN_EXT, "solidcraft", "solvecraft"];
 
-/// The extension of SolidCraft's drawings (since 0.41): sheets that draw designs.
+/// The extension of a SolidCraft drawing on its own: since SolidCraft 0.51 a drawing template
+/// (`drawing.template.save`); the drawings themselves live in the designs they belong to.
 pub const DRAWING_EXT: &str = "scdwg";
 
 /// Whether `path` names a SolidCraft file the vault keeps versions of: a design (`.sc`,
-/// `.solidcraft` or `.solvecraft`) or a drawing (`.scdwg`), any case. Drawings are kept, moved,
-/// released and shared like designs; [`is_drawing`] tells them apart.
+/// `.solidcraft` or `.solvecraft`) or a drawing template (`.scdwg`), any case. Templates are
+/// kept, moved, released and shared like designs; [`is_drawing`] tells them apart.
 pub fn is_design(path: &Path) -> bool {
     is_model(path) || is_drawing(path)
 }
@@ -977,7 +1054,7 @@ fn is_model(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| DESIGN_EXTS.iter().any(|d| e.eq_ignore_ascii_case(d)))
 }
 
-/// Whether `path` names a SolidCraft drawing (`.scdwg`, any case).
+/// Whether `path` names a SolidCraft drawing file (`.scdwg`, any case): a drawing template.
 pub fn is_drawing(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(DRAWING_EXT))
 }
@@ -1039,6 +1116,8 @@ pub struct MoveReport {
     pub updated: Vec<LinkUpdate>,
     /// Designs whose links could not be updated, and why.
     pub failed: Vec<(String, String)>,
+    /// Signed designs whose link fingerprints were left as they were ([`Vault::take_left_signed`]).
+    pub left_signed: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

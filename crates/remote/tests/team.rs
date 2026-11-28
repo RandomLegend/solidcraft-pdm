@@ -191,12 +191,12 @@ fn releases_and_restores_on_the_server() {
     let mut t = team();
     let err = {
         t.ben.checkout(LID).unwrap();
-        t.anna.act_on_design(LID, Action::Release { path: LID.into(), revision: "A".into(), note: String::new() }).unwrap_err()
+        t.anna.act_on_design(LID, Action::Release { path: LID.into(), revision: "A".into(), note: String::new(), signed: Default::default() }).unwrap_err()
     };
     assert_eq!(err.code(), Some(ErrorCode::Locked), "not while checked out");
     t.ben.undo_checkout(LID, false).unwrap();
 
-    let done = t.anna.act_on_design(LID, Action::Release { path: LID.into(), revision: "A".into(), note: "first".into() }).unwrap();
+    let done = t.anna.act_on_design(LID, Action::Release { path: LID.into(), revision: "A".into(), note: "first".into(), signed: Default::default() }).unwrap();
     assert_eq!(done.release.unwrap().revision, "A");
     assert_eq!(scformat::read_file(t.anna.absolute(LID)).unwrap().metadata.revision.as_deref(), Some("A"), "fetched again");
     assert_eq!(status(&mut t.anna, LID), RemoteStatus::UpToDate);
@@ -212,7 +212,7 @@ fn releases_and_restores_on_the_server() {
 #[test]
 fn releases_keep_production_files_on_the_server() {
     let mut t = team();
-    let done = t.anna.act_on_design(LID, Action::Release { path: LID.into(), revision: "A".into(), note: String::new() }).unwrap();
+    let done = t.anna.act_on_design(LID, Action::Release { path: LID.into(), revision: "A".into(), note: String::new(), signed: Default::default() }).unwrap();
     let version = done.release.unwrap().version;
     let files = [("lid-A.step".to_owned(), b"ISO-10303-21;".to_vec()), ("lid-A.stl".to_owned(), b"solid lid".to_vec())];
     // Reading is not enough.
@@ -398,6 +398,7 @@ fn a_properties_edit_on_the_server_brings_assemblies_fingerprints_up_to_date() {
         name: None,
         properties: vec![("description".into(), Some(description.into()))],
         comment: "Thicker".into(),
+        signed: Default::default(),
     };
     let done = t.anna.act_on_design("parts/plate.sc", edit("Base plate, 5 mm")).unwrap();
     assert_eq!(done.updated, ["asm/bench.sc"]);
@@ -416,10 +417,55 @@ fn a_properties_edit_on_the_server_brings_assemblies_fingerprints_up_to_date() {
 fn a_release_on_the_server_brings_fingerprints_up_to_date_through_sub_assemblies() {
     let mut t = team();
     add_solidcraft_041(&mut t);
-    let action = Action::Release { path: "parts/bracket.sc".into(), revision: "B".into(), note: String::new() };
+    let action = Action::Release { path: "parts/bracket.sc".into(), revision: "B".into(), note: String::new(), signed: Default::default() };
     let mut done = t.anna.act_on_design("parts/bracket.sc", action).unwrap();
     done.updated.sort();
     assert_eq!(done.updated, ["asm/bench.sc", "asm/pair.sc"]);
     assert!(link_current(&t.anna, "asm/pair.sc", "parts/bracket.sc"));
     assert!(link_current(&t.anna, "asm/bench.sc", "asm/pair.sc"));
+}
+
+/// On a server too, a design signed in SolidCraft is changed only when asked to, and a signed
+/// assembly keeps its links as signed.
+#[test]
+fn the_server_changes_a_signed_design_only_when_asked_to() {
+    let mut t = team();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scformat/tests/fixtures/sc051");
+    for (from, to) in [("parts/plate.sc", "parts/plate.sc"), ("parts/bracket.sc", "parts/bracket.sc"), ("asm/bench-signed.sc", "asm/bench.sc")] {
+        let file = t.anna.absolute(to);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join(from), &file).unwrap();
+        t.anna.add(to, "From SolidCraft 0.51").unwrap();
+    }
+    let signed = |ws: &Workspace| scformat::read_file(ws.absolute("asm/bench.sc")).unwrap().signed_as_is();
+    let edit = |signed| Action::Properties {
+        path: "asm/bench.sc".into(),
+        name: None,
+        properties: vec![("description".into(), Some("Bench, 2 m".into()))],
+        comment: "Longer".into(),
+        signed,
+    };
+    let refused = t.anna.act_on_design("asm/bench.sc", edit(protocol::Signed::Refuse)).unwrap_err();
+    assert!(refused.to_string().contains("signed in SolidCraft"), "{refused}");
+    assert!(signed(&t.anna));
+
+    // A part's release leaves the signed assembly's link as it was, and says so.
+    let release = Action::Release { path: "parts/plate.sc".into(), revision: "B".into(), note: String::new(), signed: Default::default() };
+    let done = t.anna.act_on_design("parts/plate.sc", release).unwrap();
+    assert!(done.updated.is_empty());
+    assert_eq!(done.left_signed, ["asm/bench.sc"]);
+
+    // A release of the signed assembly that keeps its signature.
+    let release = Action::Release { path: "asm/bench.sc".into(), revision: "B".into(), note: String::new(), signed: protocol::Signed::Keep };
+    let done = t.anna.act_on_design("asm/bench.sc", release).unwrap();
+    assert_eq!(done.release.unwrap().revision, "B");
+    assert!(signed(&t.anna));
+
+    t.anna.act(Action::Revise { path: "asm/bench.sc".into() }).unwrap();
+    t.anna.act_on_design("asm/bench.sc", edit(protocol::Signed::Unsign)).unwrap();
+    assert!(!signed(&t.anna), "changed as asked, and fetched");
+
+    // Moving: refused while it would change a signed design; none is left now.
+    let done = t.anna.move_file_with("parts/bracket.sc", "parts/old/bracket.sc", protocol::Signed::Refuse).unwrap();
+    assert_eq!(done.updated, ["asm/bench.sc"]);
 }

@@ -3,6 +3,50 @@
 The notes of each version become its GitLab release notes: the release job takes the section
 whose heading starts with `## <version>`.
 
+## Unreleased
+
+For SolidCraft 0.51 (design format 74, drawing format 11). Designs saved by 0.42 to 0.51 read,
+edit and export as before; these follow what changed:
+
+### App and server
+
+- Drawings live in the design they belong to since SolidCraft 0.51 (a container keeps each in
+  `drawings/<id>.json`, a plain JSON design under `drawings`). A design's details list the
+  *Drawings* it holds, with their sheets and what each draws, and a part's details the designs
+  it is *Drawn in*. Moving or renaming a design updates the drawings in other designs that draw
+  it, and a moved design's drawings keep finding what they draw. *Compare* names drawings added,
+  removed, renamed or changed. Deleting a design that is drawn elsewhere warns, as for links.
+- Releasing saves each drawing a design holds as a PDF, every sheet, kept with the release
+  (*Settings > Production files > PDF*). SolidCraft's command line program doesn't draw the views
+  of a drawing of another design file yet: such a drawing gets no PDF rather than empty views,
+  and the PDM says so. A design holding only drawings gets only PDFs, and no SolidCraft thumbnail.
+- *Pack and go* also packs what the drawings of the packed designs draw, and the designs that
+  hold only drawings of packed designs.
+- `.scdwg` files are drawing templates since SolidCraft 0.51: shown as *Drawing template*, and
+  releasing one writes no revision into it (every drawing made from it would copy it).
+- When the PDM brings an assembly's link fingerprints up to date (after editing a part's
+  properties, releasing it or moving it), the linked component now also takes the part's new
+  properties, as SolidCraft 0.51's *Update Links* does: the assembly's bill of materials and
+  drawings in SolidCraft show the part's new revision. A property changed in the assembly
+  itself stays. Assemblies saved before format 63 are left as SolidCraft left them.
+- The bill of materials counts a placement as its own type when it has one (SolidCraft 0.51's
+  *Bill of Materials Type* of an occurrence): one of three plates marked reference makes two.
+- Designs signed in SolidCraft 0.51 (`provenance/log.cbor`): *signed* in the list, a *Signed*
+  pill and a *Signature* card in the details with who signed, checked by SolidCraft's
+  `file.verify` when selected (valid, changed since signed, not valid), and trusted keys
+  (*Settings > Signatures*, *Trust this key*) shown with a green tick.
+- The PDM can't sign, so it no longer changes a signed design without asking: releasing one
+  whose file says another revision offers to keep its signature (the release is recorded, the
+  file left as signed) or write the revision; editing its properties and moves that would
+  update its links ask first; and link fingerprints are never brought up to date in a signed
+  assembly (the PDM names them). The server refuses such changes unless asked (`signed` in the
+  `release`, `properties` and `move` actions; `left_signed` in their answers); on the command
+  line `--keep-signature` and `--unsign`. Keeping a signature on release needs a 0.51 server: the
+  app refuses to ask it of an older one, which would write the revision anyway.
+- Tests use designs saved by SolidCraft 0.51.2 (`crates/scformat/tests/fixtures/sc051`), checked
+  against SolidCraft's own `component.links`, `assembly.bom`, `drawing.export`, `file.verify` and
+  re-saving.
+
 ## 0.41.0 — 2026-11-13
 
 The PDM's version now follows SolidCraft's: 0.41 is the release made for SolidCraft 0.41, and

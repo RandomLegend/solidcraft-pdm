@@ -50,6 +50,14 @@ pub(crate) fn fail(status: StatusCode, code: ErrorCode, message: impl Into<Strin
     Fail(status, ApiError::new(code, message))
 }
 
+fn vault_signed(signed: protocol::Signed) -> vault::Signed {
+    match signed {
+        protocol::Signed::Refuse => vault::Signed::Refuse,
+        protocol::Signed::Keep => vault::Signed::Keep,
+        protocol::Signed::Unsign => vault::Signed::Unsign,
+    }
+}
+
 impl From<vault::Error> for Fail {
     fn from(e: vault::Error) -> Self {
         use vault::Error as E;
@@ -58,7 +66,7 @@ impl From<vault::Error> for Fail {
             E::NotTracked(_) | E::Missing(_) | E::NoSuchVersion(..) => fail(StatusCode::NOT_FOUND, ErrorCode::NotFound, message),
             E::Locked(_, by) => Fail(StatusCode::CONFLICT, ApiError { by: Some(by), ..ApiError::new(ErrorCode::Locked, message) }),
             E::Exists(_) | E::Unchanged(_) | E::NotCheckedIn(_) | E::Obsolete(_) | E::NotReleased(_) | E::AlreadyReleased(..)
-            | E::RevisionTaken(..) | E::FolderNotEmpty(_) => fail(StatusCode::CONFLICT, ErrorCode::Conflict, message),
+            | E::RevisionTaken(..) | E::FolderNotEmpty(_) | E::Signed(_) => fail(StatusCode::CONFLICT, ErrorCode::Conflict, message),
             E::InvalidPath(_) | E::TooLong(_) | E::Design(_) | E::OutsideVault(_) => {
                 fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, message)
             }
@@ -353,7 +361,7 @@ fn apply(vault: &mut Vault, user: &User, action: Action) -> Reply<Done> {
         Action::Add { path, hash, comment } => {
             let path = Vault::relative_path(&path)?;
             if !vault::is_design(std::path::Path::new(&path)) {
-                return Err(fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, format!("{path} is not a SolidCraft design or drawing (.sc, .solidcraft, .scdwg)")));
+                return Err(fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, format!("{path} is not a SolidCraft design or drawing template (.sc, .solidcraft, .scdwg)")));
             }
             if vault.absolute(&path).exists() {
                 return Err(fail(StatusCode::CONFLICT, ErrorCode::Conflict, format!("{path} exists already")));
@@ -362,7 +370,7 @@ fn apply(vault: &mut Vault, user: &User, action: Action) -> Reply<Done> {
             let version = vault.check_in_bytes(&path, &bytes, &comment)?;
             Ok(Done { version: Some(version_info(version)), ..Done::default() })
         }
-        Action::Move { from, to } => {
+        Action::Move { from, to, signed } => {
             not_checked_out_by_others(vault, &from, user, "")?;
             // Designs whose links the move rewrites must be checked in (by anyone, also the
             // caller): otherwise their checked-out copies would be stale.
@@ -371,17 +379,19 @@ fn apply(vault: &mut Vault, user: &User, action: Action) -> Reply<Done> {
                     not_checked_out(vault, &design)?;
                 }
             }
-            let report = vault.rename(&from, &to)?;
-            Ok(Done { updated: report.updated.into_iter().map(|u| u.path).collect(), ..Done::default() })
+            let report = vault.rename_with(&from, &to, vault_signed(signed))?;
+            Ok(Done { updated: report.updated.into_iter().map(|u| u.path).collect(), left_signed: report.left_signed, ..Done::default() })
         }
-        Action::Release { path, revision, note } => {
+        Action::Release { path, revision, note, signed } => {
             not_checked_out(vault, &path)?;
             vault.take_link_updates();
-            let release = vault.release_as(&path, &revision, &note)?;
+            vault.take_left_signed();
+            let release = vault.release_with(&path, &revision, &note, vault_signed(signed))?;
             let version = vault.history(&path)?.into_iter().find(|v| v.number == release.version).map(version_info);
             // Assemblies whose link fingerprints the revision's edit brought up to date.
             let updated = vault.take_link_updates().into_iter().map(|u| u.path).collect();
-            Ok(Done { version, release: Some(release_info(release)), updated, ..Done::default() })
+            let left_signed = vault.take_left_signed();
+            Ok(Done { version, release: Some(release_info(release)), updated, left_signed, ..Done::default() })
         }
         Action::Revise { path } => {
             vault.revise(&path)?;
@@ -391,18 +401,20 @@ fn apply(vault: &mut Vault, user: &User, action: Action) -> Reply<Done> {
             vault.set_obsolete(&path, obsolete)?;
             Ok(Done::default())
         }
-        Action::Properties { path, name, properties, comment } => {
+        Action::Properties { path, name, properties, comment, signed } => {
             not_checked_out(vault, &path)?;
             let values: Vec<(&str, Option<&str>)> = properties.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
             vault.take_link_updates();
-            vault.edit_properties(&path, name.as_deref(), &values)?;
+            vault.take_left_signed();
+            vault.edit_properties_with(&path, name.as_deref(), &values, vault_signed(signed))?;
             let updated = vault.take_link_updates().into_iter().map(|u| u.path).collect();
+            let left_signed = vault.take_left_signed();
             let version = match vault.check_in(&path, &comment) {
                 Ok(v) => Some(version_info(v)),
                 Err(vault::Error::Unchanged(_)) => None,
                 Err(e) => return Err(e.into()),
             };
-            Ok(Done { version, updated, ..Done::default() })
+            Ok(Done { version, updated, left_signed, ..Done::default() })
         }
         Action::CreateFolder { path } => {
             vault.create_folder(&path)?;

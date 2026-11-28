@@ -9,7 +9,7 @@ use remote::{RemoteStatus, Workspace};
 use vault::{Lifecycle, MoveReport, Release, Vault, Version};
 
 pub enum Backend {
-    Local(Vault),
+    Local(Box<Vault>),
     /// Shared with the background scan.
     Remote(Arc<Mutex<Workspace>>),
 }
@@ -28,7 +28,7 @@ impl Backend {
             return Ok(Backend::Remote(Arc::new(Mutex::new(ws))));
         }
         match Vault::discover(dir) {
-            Ok(v) => Ok(Backend::Local(v)),
+            Ok(v) => Ok(Backend::Local(Box::new(v))),
             Err(vault::Error::NotAVault(_)) => Err(OpenError::NotAVault),
             Err(e) => Err(OpenError::Other(e.to_string())),
         }
@@ -54,7 +54,7 @@ impl Backend {
 
     pub fn local(&mut self) -> Option<&mut Vault> {
         match self {
-            Backend::Local(v) => Some(v),
+            Backend::Local(v) => Some(&mut **v),
             Backend::Remote(_) => None,
         }
     }
@@ -130,23 +130,30 @@ impl Backend {
         }
     }
 
-    pub fn rename(&mut self, from: &str, to: &str) -> Result<MoveReport> {
+    /// Moves or renames; `signed`: what to do to designs signed in SolidCraft whose links it
+    /// updates (see `vault::Signed`).
+    pub fn rename(&mut self, from: &str, to: &str, signed: vault::Signed) -> Result<MoveReport> {
         match self {
-            Backend::Local(v) => v.rename(from, to).map_err(text),
+            Backend::Local(v) => v.rename_with(from, to, signed).map_err(text),
             Backend::Remote(ws) => {
-                let updated = lock(ws).move_file(from, to).map_err(text)?;
-                Ok(MoveReport { to: to.to_owned(), updated: updated.into_iter().map(|path| vault::LinkUpdate { path, version: None }).collect(), failed: Vec::new() })
+                let done = lock(ws).move_file_with(from, to, protocol_signed(signed)).map_err(text)?;
+                Ok(MoveReport {
+                    to: to.to_owned(),
+                    updated: done.updated.into_iter().map(|path| vault::LinkUpdate { path, version: None }).collect(),
+                    failed: Vec::new(),
+                    left_signed: done.left_signed,
+                })
             }
         }
     }
 
-    pub fn move_to_folder(&mut self, path: &str, folder: &str) -> Result<MoveReport> {
+    pub fn move_to_folder(&mut self, path: &str, folder: &str, signed: vault::Signed) -> Result<MoveReport> {
         let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
         let to = if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
         if to == path {
-            return Ok(MoveReport { to, updated: Vec::new(), failed: Vec::new() });
+            return Ok(MoveReport { to, ..MoveReport::default() });
         }
-        self.rename(path, &to)
+        self.rename(path, &to, signed)
     }
 
     /// Deletes a design: in a vault into its recently deleted (kept 30 days), on a server for
@@ -191,13 +198,18 @@ impl Backend {
         }
     }
 
-    pub fn release_as(&mut self, path: &str, revision: &str, note: &str) -> Result<Release> {
+    /// Releases; with the signed assemblies whose links it left as they were.
+    pub fn release_as(&mut self, path: &str, revision: &str, note: &str, signed: vault::Signed) -> Result<(Release, Vec<String>)> {
         match self {
-            Backend::Local(v) => v.release_as(path, revision, note).map_err(text),
+            Backend::Local(v) => {
+                v.take_left_signed();
+                let release = v.release_with(path, revision, note, signed).map_err(text)?;
+                Ok((release, v.take_left_signed()))
+            }
             Backend::Remote(ws) => {
-                let action = Action::Release { path: path.to_owned(), revision: revision.to_owned(), note: note.to_owned() };
+                let action = Action::Release { path: path.to_owned(), revision: revision.to_owned(), note: note.to_owned(), signed: protocol_signed(signed) };
                 let done = lock(ws).act_on_design(path, action).map_err(text)?;
-                Ok(release(done.release.ok_or("the server recorded no release")?))
+                Ok((release(done.release.ok_or("the server recorded no release")?), done.left_signed))
             }
         }
     }
@@ -237,15 +249,25 @@ impl Backend {
     }
 
     /// Writes design properties; `check_in`: with this comment as a new version (on a server
-    /// always: the server's copy is the one that changes). The version number, if one was made.
-    pub fn save_properties(&mut self, path: &str, name: &str, properties: &[(&str, Option<&str>)], check_in: Option<&str>) -> Result<Option<u32>> {
+    /// always: the server's copy is the one that changes). The version number, if one was made,
+    /// and the signed assemblies whose links it left as they were.
+    pub fn save_properties(
+        &mut self,
+        path: &str,
+        name: &str,
+        properties: &[(&str, Option<&str>)],
+        check_in: Option<&str>,
+        signed: vault::Signed,
+    ) -> Result<(Option<u32>, Vec<String>)> {
         match self {
             Backend::Local(v) => {
-                v.edit_properties(path, Some(name), properties).map_err(text)?;
-                let Some(comment) = check_in else { return Ok(None) };
+                v.take_left_signed();
+                v.edit_properties_with(path, Some(name), properties, signed).map_err(text)?;
+                let left_signed = v.take_left_signed();
+                let Some(comment) = check_in else { return Ok((None, left_signed)) };
                 match v.check_in(path, comment) {
-                    Ok(version) => Ok(Some(version.number)),
-                    Err(vault::Error::Unchanged(_)) => Ok(None),
+                    Ok(version) => Ok((Some(version.number), left_signed)),
+                    Err(vault::Error::Unchanged(_)) => Ok((None, left_signed)),
                     Err(e) => Err(e.to_string()),
                 }
             }
@@ -255,9 +277,10 @@ impl Backend {
                     name: Some(name.to_owned()),
                     properties: properties.iter().map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned))).collect(),
                     comment: check_in.unwrap_or("Edited properties").to_owned(),
+                    signed: protocol_signed(signed),
                 };
                 let done = lock(ws).act_on_design(path, action).map_err(text)?;
-                Ok(done.version.map(|v| v.number))
+                Ok((done.version.map(|v| v.number), done.left_signed))
             }
         }
     }
@@ -266,6 +289,14 @@ impl Backend {
 pub enum OpenError {
     NotAVault,
     Other(String),
+}
+
+fn protocol_signed(signed: vault::Signed) -> protocol::Signed {
+    match signed {
+        vault::Signed::Refuse => protocol::Signed::Refuse,
+        vault::Signed::Keep => protocol::Signed::Keep,
+        vault::Signed::Unsign => protocol::Signed::Unsign,
+    }
 }
 
 fn lock(ws: &Arc<Mutex<Workspace>>) -> MutexGuard<'_, Workspace> {

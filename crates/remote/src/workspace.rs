@@ -506,7 +506,13 @@ impl Workspace {
     /// Moves or renames on the server (with link updates), then here; designs whose links the
     /// server updated are fetched again when unchanged here.
     pub fn move_file(&mut self, from: &str, to: &str) -> Result<Vec<String>> {
-        let done = self.client.act(&self.state.vault, &Action::Move { from: from.to_owned(), to: to.to_owned() })?;
+        Ok(self.move_file_with(from, to, protocol::Signed::Refuse)?.updated)
+    }
+
+    /// [`Workspace::move_file`], doing `signed` to the signed designs whose links the server
+    /// updates; what the server did.
+    pub fn move_file_with(&mut self, from: &str, to: &str, signed: protocol::Signed) -> Result<protocol::Done> {
+        let done = self.client.act(&self.state.vault, &Action::Move { from: from.to_owned(), to: to.to_owned(), signed })?;
         let (src, dst) = (self.absolute(from), self.absolute(to));
         if src.exists() && !dst.exists() {
             if let Some(dir) = dst.parent() {
@@ -528,7 +534,7 @@ impl Workspace {
             }
         }
         self.save()?;
-        Ok(done.updated)
+        Ok(done)
     }
 
     /// An action on the server that changes a design there (release, properties…); the local

@@ -1,5 +1,5 @@
 //! What changed between two versions of a design: properties, parameters, features, components,
-//! links, and which other parts of the document differ.
+//! links, drawings, and which other parts of the document differ.
 
 use std::collections::BTreeMap;
 
@@ -45,6 +45,9 @@ pub struct Comparison {
     pub components: Vec<Change>,
     /// By component: the linked design's path.
     pub links: Vec<Change>,
+    /// By drawing (SolidCraft 0.51): added, removed, renamed, or changed (`after` ends in
+    /// `(changed)`).
+    pub drawings: Vec<Change>,
     /// Other parts of the document that differ (`appearances`, `materials`, `configs`…).
     pub other: Vec<String>,
 }
@@ -61,7 +64,7 @@ pub fn compare(before: &[u8], after: &[u8]) -> crate::Result<Comparison> {
 }
 
 /// Keys handled by name; everything else is reported in `other` when it differs.
-const COMPARED: [&str; 9] = ["format", "name", "units", "metadata", "params", "features", "components", "links", "next_id"];
+const COMPARED: [&str; 10] = ["format", "name", "units", "metadata", "params", "features", "components", "links", "drawings", "next_id"];
 
 pub fn compare_documents(a: &Value, b: &Value) -> Comparison {
     let (a, b) = (&as_design(a), &as_design(b));
@@ -120,6 +123,33 @@ pub fn compare_documents(a: &Value, b: &Value) -> Comparison {
         if la.contains_key(&id) && la.get(&id) == lb.get(&id) && digest(a) != digest(b) {
             let path = lb[&id].clone();
             c.links.push(Change { what: label, before: Some(path.clone()), after: Some(format!("{path} (read again)")) });
+        }
+    }
+
+    // Drawings, by id: a container's are inline here, as `read_document` gives them.
+    let drawings = |doc: &Value| -> BTreeMap<String, (String, Value)> {
+        array(&doc["drawings"])
+            .iter()
+            .filter_map(|d| {
+                let id = text(&d["id"])?;
+                let name = d["name"].as_str().filter(|n| !n.trim().is_empty()).map_or_else(|| format!("drawing {id}"), str::to_owned);
+                Some((id, (name, d.clone())))
+            })
+            .collect()
+    };
+    let (da, db) = (drawings(a), drawings(b));
+    for id in union_keys(&da, &db) {
+        match (da.get(&id), db.get(&id)) {
+            (Some((before, x)), Some((after, y))) if x != y => {
+                let changed = { let (mut x, mut y) = (x.clone(), y.clone()); x["name"] = Value::Null; y["name"] = Value::Null; x != y };
+                let after = if changed { format!("{after} (changed)") } else { after.clone() };
+                c.drawings.push(Change { what: before.clone(), before: Some(before.clone()), after: Some(after) });
+            }
+            (Some(_), Some(_)) => {}
+            (before, after) => {
+                let what = after.or(before).map(|(n, _)| n.clone()).unwrap_or_default();
+                c.drawings.push(Change { what, before: before.map(|(n, _)| n.clone()), after: after.map(|(n, _)| n.clone()) });
+            }
         }
     }
 

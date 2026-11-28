@@ -10,11 +10,18 @@
 //!
 //! The format is detected from the contents (ZIP signature `50 4b 03 04`), never from the name.
 //!
-//! A **drawing** (`.scdwg`, SolidCraft 0.41) is read the same way and described by the same
-//! [`DesignInfo`] ([`Kind::Drawing`]): a container whose `container.json` says
-//! `"content": "drawing"` and holds `drawing.json`, or plain JSON with
-//! `"format": "solidcraft-drawing/N"`. Its properties are the design properties' rules (kept under
-//! `properties`), and the designs it draws (`sources`) are its [`Link`]s.
+//! **Drawings** live in the design they belong to (SolidCraft 0.51, design format 59): a container
+//! keeps each in an entry of its own, `drawings/<id>.json`, beside `document.json`; a plain JSON
+//! design keeps them inline, under `drawings`. A drawing draws the design it is in (a source with
+//! no `path`) or other design files (a source whose `path` is relative to the design's folder):
+//! [`DesignInfo::drawings`], whose sources are [`Link`]s naming their drawing.
+//!
+//! A `.scdwg` file is a drawing on its own ([`Kind::Drawing`]): since SolidCraft 0.51 a drawing
+//! *template* (`drawing.template.save`), read the same way and described by the same
+//! [`DesignInfo`]: a container whose `container.json` says `"content": "drawing"` and holds
+//! `drawing.json`, or plain JSON with `"format": "solidcraft-drawing/N"`. Its properties are the
+//! design properties' rules (kept under `properties`), and the designs it draws (`sources`, none
+//! in a template) are its [`Link`]s.
 //!
 //! This crate reads only what a PDM needs (and writes new, empty designs, [`new_design`]): the design properties (`metadata`), name, units,
 //! counts, components, links to other design files and the thumbnail. It never evaluates
@@ -22,6 +29,9 @@
 //! releases: unknown fields are ignored.
 
 pub mod compare;
+pub mod signature;
+
+pub use signature::Signature;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -53,6 +63,8 @@ pub enum Error {
     UnsupportedContainer(String),
     #[error("container has no {0}")]
     MissingPart(&'static str),
+    #[error("{0}")]
+    Edit(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -186,6 +198,27 @@ pub struct Occurrence {
     pub component: u64,
     #[serde(default)]
     pub parent: u64,
+    /// How this placement counts in a bill of materials in place of its component's type
+    /// (SolidCraft 0.51, format 59: `occurrence.bom_type`), as stored: read it with
+    /// [`Occurrence::bom_type`].
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub bom_type: Option<String>,
+}
+
+impl Occurrence {
+    /// The bill of materials type this placement counts as: its own, else its component's (as
+    /// SolidCraft's `occurrence_bom_types`). A word this crate doesn't know counts as none.
+    pub fn bom_type(&self, component: &Component) -> BomType {
+        self.bom_type.as_deref().and_then(BomType::parse).unwrap_or_else(|| component.metadata.bom_type())
+    }
+}
+
+/// Text, or `None` for anything else (a damaged or newer value never fails the whole read).
+fn text_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 /// A component that is a standard part (a fastener, pin, bearing), rebuilt from a catalogue.
@@ -219,24 +252,91 @@ pub struct Link {
     pub path: String,
     /// A drawing's source: its id, as stored.
     pub source: Option<String>,
+    /// The drawing a source belongs to, by id, when a design holds it ([`DesignInfo::drawings`]);
+    /// `None` for a component's link and for the sources of a `.scdwg` file.
+    pub drawing: Option<String>,
     /// The SHA-256 of the linked file's bytes as the assembly last read them (SolidCraft 0.41,
     /// format 46): a file that no longer has it shows as changed, for Update Links.
     pub file_sha256: Option<String>,
+    /// The linked design's properties as the component last took them (SolidCraft 0.51, format
+    /// 63: `inherited_metadata`); `None` when the link keeps none.
+    pub inherited_metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
+
+/// The format from which a link keeps the linked design's properties it took, and Update Links
+/// brings the component's properties along with the design's (`link-inherited-metadata`).
+pub const INHERITED_METADATA_FORMAT: u32 = 63;
 
 impl Link {
     /// Writes a new `path` for this link into a design's or drawing's document (as
-    /// [`edit_document`] hands it over).
+    /// [`edit_document`] hands it over: with a container's drawings inline, under `drawings`).
     pub fn set_path(&self, doc: &mut serde_json::Value, path: &str) {
-        let entry = match &self.source {
-            Some(id) => doc
+        fn source<'a>(holder: &'a mut serde_json::Value, id: &str) -> Option<&'a mut serde_json::Value> {
+            holder
                 .get_mut("sources")
                 .and_then(serde_json::Value::as_array_mut)
-                .and_then(|sources| sources.iter_mut().find(|s| source_id(&s["id"]).as_deref() == Some(id))),
-            None => doc.get_mut("links").and_then(|l| l.get_mut(self.component.to_string())),
+                .and_then(|sources| sources.iter_mut().find(|s| source_id(&s["id"]).as_deref() == Some(id)))
+        }
+        let entry = match (&self.drawing, &self.source) {
+            (Some(drawing), Some(id)) => doc
+                .get_mut("drawings")
+                .and_then(serde_json::Value::as_array_mut)
+                .and_then(|drawings| drawings.iter_mut().find(|d| source_id(&d["id"]).as_deref() == Some(drawing)))
+                .and_then(|d| source(d, id)),
+            (None, Some(id)) => source(doc, id),
+            (_, None) => doc.get_mut("links").and_then(|l| l.get_mut(self.component.to_string())),
         };
         if let Some(entry) = entry.filter(|e| e.is_object()) {
             entry["path"] = serde_json::Value::String(path.to_owned());
+        }
+    }
+
+    /// Brings the linked component's part properties along with the linked design's own
+    /// (`source`, its `metadata`), as SolidCraft's Update Links does since format 63 when it reads
+    /// the design again: a property the component still has as the link last took it follows the
+    /// design; one changed in this design stays as it is. The link then records `source` as what
+    /// it took (left out when the design has none, as SolidCraft saves it). A design saved in an
+    /// older format is left as it is: the SolidCraft that saved it doesn't do this.
+    pub fn inherit_metadata(&self, doc: &mut serde_json::Value, source: &serde_json::Map<String, serde_json::Value>) {
+        use serde_json::Value;
+        let format = doc.get("format").and_then(Value::as_str).and_then(|f| f.strip_prefix("solidcraft/")).and_then(|n| n.parse::<u32>().ok());
+        if self.source.is_some() || format.is_none_or(|n| n < INHERITED_METADATA_FORMAT) {
+            return;
+        }
+        let key = self.component.to_string();
+        let Some(link) = doc.get("links").and_then(|l| l.get(&key)).filter(|l| l.is_object()) else { return };
+        let taken = link.get("inherited_metadata").and_then(Value::as_object).cloned().unwrap_or_default();
+        let component = doc
+            .get_mut("components")
+            .and_then(Value::as_array_mut)
+            .and_then(|cs| cs.iter_mut().find(|c| c.get("id").and_then(Value::as_u64) == Some(self.component)))
+            .and_then(Value::as_object_mut);
+        if let Some(component) = component {
+            let had = component.get("metadata").is_some();
+            let mut metadata = component.get("metadata").and_then(Value::as_object).cloned().unwrap_or_default();
+            let keys: std::collections::BTreeSet<&String> = source.keys().chain(taken.keys()).collect();
+            for key in keys {
+                if metadata.get(key) == taken.get(key) {
+                    match source.get(key) {
+                        Some(value) => metadata.insert(key.clone(), value.clone()),
+                        None => metadata.shift_remove(key),
+                    };
+                }
+            }
+            if had || !metadata.is_empty() {
+                // SolidCraft keeps properties sorted by key.
+                metadata.sort_keys();
+                component.insert("metadata".to_owned(), Value::Object(metadata));
+            }
+        }
+        if let Some(link) = doc.get_mut("links").and_then(|l| l.get_mut(&key)).and_then(Value::as_object_mut) {
+            if source.is_empty() {
+                link.shift_remove("inherited_metadata");
+            } else {
+                let mut took = source.clone();
+                took.sort_keys();
+                link.insert("inherited_metadata".to_owned(), Value::Object(took));
+            }
         }
     }
 
@@ -305,6 +405,8 @@ pub struct DesignInfo {
     /// Components that are standard parts, by component id.
     pub standard_parts: BTreeMap<u64, StandardPart>,
     pub links: Vec<Link>,
+    /// The drawings the design holds (SolidCraft 0.51), in the order the file keeps them.
+    pub drawings: Vec<Drawing>,
     /// Entries under `blobs/` (containers only).
     pub blob_count: usize,
     /// A drawing's sheets.
@@ -313,6 +415,16 @@ pub struct DesignInfo {
     pub has_model_cache: bool,
     /// The portable 240×150 PNG, when the container carries one.
     pub thumbnail_png: Option<Vec<u8>>,
+    /// Its signatures (SolidCraft 0.51), as the file states them: read, not verified.
+    pub signature: Option<Signature>,
+}
+
+impl DesignInfo {
+    /// Whether the PDM changing the file would leave a signature that covers it now covering an
+    /// earlier version (see [`Signature::covers`]).
+    pub fn signed_as_is(&self) -> bool {
+        self.signature.as_ref().is_some_and(|s| s.covers)
+    }
 }
 
 impl DesignInfo {
@@ -321,6 +433,34 @@ impl DesignInfo {
         let format = self.format.as_deref()?;
         format.strip_prefix("solidcraft/").or_else(|| format.strip_prefix(DRAWING_FORMAT_PREFIX))?.parse().ok()
     }
+
+    /// Whether the design has a model of its own (features or components), and not only drawings.
+    pub fn has_model(&self) -> bool {
+        self.feature_count > 0 || !self.components.is_empty()
+    }
+
+    /// The sources of the design's drawings that are other design files ([`Drawing::sources`]).
+    pub fn drawing_sources(&self) -> impl Iterator<Item = &Link> {
+        self.drawings.iter().flat_map(|d| d.sources.iter())
+    }
+}
+
+/// A drawing a design holds (SolidCraft 0.51, design format 59).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawing {
+    /// Unique among the design's drawings.
+    pub id: String,
+    pub name: Option<String>,
+    /// `solidcraft-drawing/N`.
+    pub format: Option<String>,
+    pub sheet_count: usize,
+    /// Its drawing properties (`properties`), as a design's.
+    pub properties: Metadata,
+    /// Whether it draws the design it is in (a source without `path`).
+    pub draws_itself: bool,
+    /// The other design files it draws: each a [`Link`] with `source` and `drawing` set, its path
+    /// relative to the folder of the design it is in.
+    pub sources: Vec<Link>,
 }
 
 /// A new, empty design: plain JSON in format 1, which every SolidCraft release opens and upgrades
@@ -402,16 +542,20 @@ pub fn kind_of(bytes: &[u8]) -> Kind {
     }
 }
 
-/// A design's whole document (`document.json` of a container, or the plain JSON design).
+/// A design's whole document (`document.json` of a container, or the plain JSON design), as a
+/// plain JSON save lays it out: a container's drawings inline, under `drawings`.
 pub fn read_document(bytes: &[u8]) -> Result<serde_json::Value> {
     if bytes.starts_with(&ZIP_SIGNATURE) {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
         let part = document_part(&zip);
-        return match zip.by_name(part) {
-            Ok(entry) => Ok(serde_json::from_slice(&read_bounded(entry, MAX_PART_BYTES, part)?)?),
-            Err(zip::result::ZipError::FileNotFound) => Err(Error::MissingPart(part)),
-            Err(e) => Err(e.into()),
+        let mut doc: serde_json::Value = match zip.by_name(part) {
+            Ok(entry) => serde_json::from_slice(&read_bounded(entry, MAX_PART_BYTES, part)?)?,
+            Err(zip::result::ZipError::FileNotFound) => return Err(Error::MissingPart(part)),
+            Err(e) => return Err(e.into()),
         };
+        let drawings = read_drawing_entries(&mut zip)?;
+        inline_drawings(&mut doc, &drawings);
+        return Ok(doc);
     }
     if bytes.len() as u64 > MAX_PART_BYTES {
         return Err(Error::TooLarge("design"));
@@ -419,10 +563,44 @@ pub fn read_document(bytes: &[u8]) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(bytes)?)
 }
 
+/// A container's drawings: the entries `drawings/<id>.json` (SolidCraft 0.51), in the container's
+/// order, each as its name and document (`None` when it isn't JSON: it is never written back).
+fn read_drawing_entries<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Vec<(String, Option<serde_json::Value>)>> {
+    let names: Vec<String> = (0..zip.len()).filter_map(|i| zip.name_for_index(i)).filter(|n| is_drawing_entry(n)).map(str::to_owned).collect();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let bytes = read_bounded(zip.by_name(&name)?, MAX_PART_BYTES, "drawing")?;
+        out.push((name, serde_json::from_slice(&bytes).ok()));
+    }
+    Ok(out)
+}
+
+/// `drawings/<id>.json`: an entry directly in `drawings/`.
+fn is_drawing_entry(name: &str) -> bool {
+    name.strip_prefix("drawings/").and_then(|n| n.strip_suffix(".json")).is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// Puts a container's drawings into its document as a plain JSON design keeps them (unless the
+/// document has `drawings` of its own already); whether it did.
+fn inline_drawings(doc: &mut serde_json::Value, drawings: &[(String, Option<serde_json::Value>)]) -> bool {
+    let Some(object) = doc.as_object_mut() else { return false };
+    if drawings.is_empty() || object.contains_key("drawings") {
+        return false;
+    }
+    let list = drawings.iter().map(|(_, d)| d.clone().unwrap_or(serde_json::Value::Null)).collect();
+    object.insert("drawings".to_owned(), serde_json::Value::Array(list));
+    true
+}
+
 /// Changes a design's document (`document.json` of a container, or the plain JSON design) and
 /// returns the new file. Everything else is kept exactly: the other entries of a container are
 /// copied byte for byte, key order and every number (bit for bit) survive the round trip, and
 /// a plain JSON design keeps its pretty or compact layout.
+///
+/// A container's drawings (`drawings/<id>.json`) are handed to `edit` inline, under `drawings`,
+/// as a plain JSON design keeps them, and go back to their own entries: only a drawing `edit`
+/// changed is written again (SolidCraft's layout, pretty printed). `edit` may change drawings but
+/// not add or remove them.
 ///
 /// SolidCraft's model cache and thumbnail key in a container record the hash of the old
 /// document, so they read as stale: SolidCraft rebuilds the model on the next open (a cache
@@ -459,27 +637,58 @@ fn edit_container(bytes: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Re
         Err(zip::result::ZipError::FileNotFound) => return Err(Error::MissingPart(part)),
         Err(e) => return Err(e.into()),
     };
+    let drawings = if part == DRAWING_PART { Vec::new() } else { read_drawing_entries(&mut zip)? };
+    let inlined = inline_drawings(&mut doc, &drawings);
     let before = doc.clone();
     edit(&mut doc);
     if doc == before {
         return Ok(bytes.to_vec());
     }
-    let document = serde_json::to_vec(&doc)?;
+    // The drawings go back to their entries; those `edit` changed are written again.
+    let mut rewritten: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    if inlined {
+        let edited = doc.as_object_mut().and_then(|o| o.shift_remove("drawings"));
+        let edited = match edited {
+            Some(serde_json::Value::Array(list)) if list.len() == drawings.len() => list,
+            _ => return Err(Error::Edit("the drawings of a design can't be added or removed here")),
+        };
+        for ((name, original), now) in drawings.iter().zip(edited) {
+            match original {
+                Some(original) if *original == now => {}
+                Some(_) => {
+                    rewritten.insert(name.as_str(), serde_json::to_vec_pretty(&now)?);
+                }
+                None if now.is_null() => {}
+                None => return Err(Error::Edit("a drawing that isn't JSON can't be changed")),
+            }
+        }
+    }
+    let before_document = {
+        let mut b = before;
+        if inlined {
+            b.as_object_mut().map(|o| o.shift_remove("drawings"));
+        }
+        b
+    };
+    let document = (doc != before_document).then(|| serde_json::to_vec(&doc)).transpose()?;
 
     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(bytes.len())));
     for i in 0..zip.len() {
         let entry = zip.by_index_raw(i)?;
-        if entry.name() == part {
-            // As SolidCraft writes it: Deflate level 1.
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated)
-                .compression_level(Some(1))
-                .last_modified_time(entry.last_modified().unwrap_or_default());
-            drop(entry);
-            out.start_file(part, options)?;
-            std::io::Write::write_all(&mut out, &document)?;
-        } else {
-            out.raw_copy_file(entry)?;
+        let name = entry.name().to_owned();
+        let new = if name == part { document.as_deref() } else { rewritten.get(name.as_str()).map(Vec::as_slice) };
+        match new {
+            Some(new) => {
+                // As SolidCraft writes it: Deflate level 1.
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .compression_level(Some(1))
+                    .last_modified_time(entry.last_modified().unwrap_or_default());
+                drop(entry);
+                out.start_file(name, options)?;
+                std::io::Write::write_all(&mut out, new)?;
+            }
+            None => out.raw_copy_file(entry)?,
         }
     }
     Ok(out.finish()?.into_inner())
@@ -523,6 +732,16 @@ fn read_container<R: Read + Seek>(source: R) -> Result<DesignInfo> {
         Err(e) => return Err(e.into()),
     };
 
+    // The drawings it holds: a damaged one is passed over, as a missing thumbnail is.
+    let names: Vec<String> = (0..zip.len()).filter_map(|i| zip.name_for_index(i)).filter(|n| is_drawing_entry(n)).map(str::to_owned).collect();
+    let mut drawings = Vec::with_capacity(names.len());
+    for name in names {
+        let bytes = read_bounded(zip.by_name(&name)?, MAX_PART_BYTES, "drawing")?;
+        if let Some(drawing) = serde_json::from_slice::<RawDrawing>(&bytes).ok().and_then(RawDrawing::into_drawing) {
+            drawings.push(drawing);
+        }
+    }
+
     let blob_count = zip.file_names().filter(|n| n.starts_with("blobs/")).count();
     let has_model_cache = zip.file_names().any(|n| n == "cache/model.json");
 
@@ -534,7 +753,10 @@ fn read_container<R: Read + Seek>(source: R) -> Result<DesignInfo> {
         .and_then(|e| read_bounded(e, MAX_THUMBNAIL_BYTES, "thumbnail").ok())
         .filter(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
+    let signature = signature::read(&mut zip);
     let mut info = doc.into_info(Encoding::Container);
+    info.signature = signature;
+    info.drawings.extend(drawings);
     info.blob_count = blob_count;
     info.has_model_cache = has_model_cache;
     info.thumbnail_png = thumbnail_png;
@@ -552,6 +774,8 @@ struct RawContainer {
 #[derive(Deserialize)]
 struct RawDrawing {
     #[serde(default)]
+    id: Option<serde_json::Value>,
+    #[serde(default)]
     format: Option<String>,
     #[serde(default)]
     name: Option<String>,
@@ -564,35 +788,60 @@ struct RawDrawing {
 }
 
 impl RawDrawing {
-    fn into_info(self, encoding: Encoding) -> DesignInfo {
-        let properties = match self.properties {
+    fn properties(&mut self) -> Metadata {
+        Metadata::from_map(match self.properties.take() {
             Some(serde_json::Value::Object(m)) => m.into_iter().collect(),
             _ => BTreeMap::new(),
-        };
-        let links = self
-            .sources
+        })
+    }
+
+    /// Its sources that name a file, as links (of the drawing `drawing` in a design).
+    fn links(&self, drawing: Option<&str>) -> Vec<Link> {
+        self.sources
             .iter()
             .filter_map(|s| {
-                Some(Link { component: 0, path: s.get("path")?.as_str()?.to_owned(), source: Some(source_id(s.get("id")?)?), file_sha256: None })
+                Some(Link {
+                    component: 0,
+                    path: s.get("path")?.as_str()?.to_owned(),
+                    source: Some(source_id(s.get("id")?)?),
+                    drawing: drawing.map(str::to_owned),
+                    file_sha256: None,
+                    inherited_metadata: None,
+                })
             })
-            .collect();
+            .collect()
+    }
+
+    /// As a design holds it; `None` without an id (SolidCraft refuses such a drawing).
+    fn into_drawing(mut self) -> Option<Drawing> {
+        let id = source_id(self.id.as_ref()?)?;
+        let sources = self.links(Some(&id));
+        let draws_itself = self.sources.iter().any(|s| s.is_object() && s.get("path").is_none());
+        Some(Drawing { properties: self.properties(), id, name: self.name, format: self.format, sheet_count: self.sheets.len(), draws_itself, sources })
+    }
+
+    fn into_info(mut self, encoding: Encoding) -> DesignInfo {
+        let metadata = self.properties();
+        let links = self.links(None);
         DesignInfo {
             kind: Kind::Drawing,
             encoding,
             format: self.format,
             name: self.name,
             units: None,
-            metadata: Metadata::from_map(properties),
+            metadata,
             feature_count: 0,
             param_count: 0,
             components: Vec::new(),
             occurrences: Vec::new(),
             standard_parts: BTreeMap::new(),
             links,
+            drawings: Vec::new(),
             blob_count: 0,
             sheet_count: self.sheets.len(),
             has_model_cache: false,
             thumbnail_png: None,
+            signature: None,
         }
     }
 }
@@ -622,6 +871,10 @@ struct RawDocument {
     /// Component id (as a JSON object key) → link.
     #[serde(default)]
     links: BTreeMap<String, RawLink>,
+    /// A plain JSON design's drawings (a container keeps each in an entry of its own); one that
+    /// can't be read is passed over.
+    #[serde(default)]
+    drawings: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -629,6 +882,8 @@ struct RawLink {
     path: String,
     #[serde(default)]
     file_sha256: Option<String>,
+    #[serde(default)]
+    inherited_metadata: Option<serde_json::Value>,
 }
 
 impl RawDocument {
@@ -636,11 +891,31 @@ impl RawDocument {
         let links = self
             .links
             .into_iter()
-            .filter_map(|(id, link)| Some(Link { component: id.parse().ok()?, path: link.path, source: None, file_sha256: link.file_sha256 }))
+            .filter_map(|(id, link)| {
+                Some(Link {
+                    component: id.parse().ok()?,
+                    path: link.path,
+                    source: None,
+                    drawing: None,
+                    file_sha256: link.file_sha256,
+                    inherited_metadata: match link.inherited_metadata {
+                        Some(serde_json::Value::Object(m)) => Some(m),
+                        _ => None,
+                    },
+                })
+            })
             .collect();
         let occurrences = self.occurrences.unwrap_or_else(|| {
-            self.components.iter().map(|c| Occurrence { id: 0, component: c.id, parent: c.parent }).collect()
+            self.components.iter().map(|c| Occurrence { id: 0, component: c.id, parent: c.parent, bom_type: None }).collect()
         });
+        let drawings = match self.drawings {
+            Some(serde_json::Value::Array(list)) => list,
+            _ => Vec::new(),
+        };
+        let drawings = drawings
+            .into_iter()
+            .filter_map(|d| serde_json::from_value::<RawDrawing>(d).ok().and_then(RawDrawing::into_drawing))
+            .collect();
         let standard_parts = self.parts.into_iter().filter_map(|(id, p)| Some((id.parse().ok()?, p))).collect();
         DesignInfo {
             kind: Kind::Design,
@@ -655,10 +930,12 @@ impl RawDocument {
             occurrences,
             standard_parts,
             links,
+            drawings,
             blob_count: 0,
             sheet_count: 0,
             has_model_cache: false,
             thumbnail_png: None,
+            signature: None,
         }
     }
 }

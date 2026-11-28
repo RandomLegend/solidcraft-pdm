@@ -3,7 +3,10 @@
 //! approves anything.
 //!
 //! Releasing writes the next revision (A, B, C… or 01, 02…) into the design's `revision`
-//! property, checks that in and records it. A released design that changes and is checked in
+//! property, checks that in and records it. A drawing template (`.scdwg`) is released as it is:
+//! a drawing made from it copies its properties, so a revision there would be every new
+//! drawing's. A design signed in SolidCraft is not changed unless the caller says so ([`Signed`]):
+//! the PDM can't sign it again. A released design that changes and is checked in
 //! again is work in progress on the next revision. Released files are not made read-only:
 //! SolidCraft saves by renaming a new file over the old one, which a read-only file does not
 //! prevent, so the PDM shows a changed released design instead.
@@ -14,7 +17,7 @@ use std::fs;
 use rusqlite::{OptionalExtension, params};
 
 use crate::store::write_atomic;
-use crate::{Error, Result, Vault, Version};
+use crate::{Error, Result, Signed, Vault, Version};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
@@ -222,10 +225,18 @@ impl Vault {
         self.release_as(path, &revision, note)
     }
 
-    /// Releases the design as `revision`: writes it into the design's `revision` property,
-    /// checks that in, and records the release. The design must be checked in, and the
-    /// revision new for it.
+    /// Releases the design as `revision`: writes it into the design's `revision` property (not
+    /// into a drawing template's), checks that in, and records the release. The design must be
+    /// checked in, and the revision new for it. A signed design that doesn't say this revision
+    /// yet is refused ([`Vault::release_with`] chooses).
     pub fn release_as(&mut self, path: &str, revision: &str, note: &str) -> Result<Release> {
+        self.release_with(path, revision, note, Signed::Refuse)
+    }
+
+    /// [`Vault::release_as`]; `signed`: for a design signed as it is, whether to write the
+    /// revision anyway ([`Signed::Unsign`]), record the release without writing it
+    /// ([`Signed::Keep`]: the file keeps the revision it says), or refuse.
+    pub fn release_with(&mut self, path: &str, revision: &str, note: &str, signed: Signed) -> Result<Release> {
         let revision = revision.trim().to_owned();
         if revision.is_empty() || revision.len() > 64 {
             return Err(Error::Design(format!("{revision:?} is not a revision")));
@@ -247,7 +258,10 @@ impl Vault {
             return Err(Error::RevisionTaken(path.to_owned(), revision));
         }
 
-        self.edit_properties(path, None, &[("revision", Some(&revision))])?;
+        let keep_file = crate::is_drawing(std::path::Path::new(path)) || (signed == Signed::Keep && self.signed_as_is(path));
+        if !keep_file {
+            self.edit_properties_with(path, None, &[("revision", Some(&revision))], signed)?;
+        }
         let note = note.trim();
         let comment = if note.is_empty() { format!("Released revision {revision}") } else { format!("Released revision {revision}: {note}") };
         let version = match self.check_in(path, &comment) {
@@ -309,8 +323,15 @@ impl Vault {
     /// Changes the design's name and design properties in its file (a drawing's `properties`).
     /// Assemblies whose links recorded the file as it was take its new fingerprint
     /// ([`Vault::take_link_updates`] names them). (`None` or empty text
-    /// removes a property). Not checked in: the file then has changes like any edit.
+    /// removes a property). Not checked in: the file then has changes like any edit. A design
+    /// signed as it is is refused ([`Vault::edit_properties_with`] can allow it).
     pub fn edit_properties(&mut self, path: &str, name: Option<&str>, properties: &[(&str, Option<&str>)]) -> Result<()> {
+        self.edit_properties_with(path, name, properties, Signed::Refuse)
+    }
+
+    /// [`Vault::edit_properties`]; `signed`: [`Signed::Unsign`] changes a design signed as it is
+    /// anyway. An edit that changes nothing never minds a signature.
+    pub fn edit_properties_with(&mut self, path: &str, name: Option<&str>, properties: &[(&str, Option<&str>)], signed: Signed) -> Result<()> {
         for (key, value) in properties {
             if value.is_some_and(|v| v.len() > MAX_PROPERTY_BYTES) {
                 return Err(Error::TooLong((*key).to_owned()));
@@ -346,6 +367,9 @@ impl Vault {
             }
         })
         .map_err(|e| Error::Design(format!("{path}: {e}")))?;
+        if edited != bytes && signed != Signed::Unsign && scformat::read(std::io::Cursor::new(&bytes)).is_ok_and(|i| i.signed_as_is()) {
+            return Err(Error::Signed(vec![path.to_owned()]));
+        }
         if edited != bytes {
             let perms = fs::metadata(&file).ok().map(|m| m.permissions());
             write_atomic(&file, &edited, perms.as_ref())?;

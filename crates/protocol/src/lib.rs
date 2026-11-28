@@ -158,13 +158,33 @@ pub enum Action {
     /// A new design (uploaded as `hash`), v1.
     Add { path: String, hash: String, comment: String },
     /// Moves or renames, updating links in other designs (refused while any of them is checked
-    /// out by someone else).
-    Move { from: String, to: String },
-    Release { path: String, revision: String, note: String },
+    /// out by someone else). `signed`: for the designs to update that are signed in SolidCraft.
+    Move {
+        from: String,
+        to: String,
+        #[serde(default)]
+        signed: Signed,
+    },
+    /// `signed`: for a design signed in SolidCraft that doesn't say this revision yet.
+    Release {
+        path: String,
+        revision: String,
+        note: String,
+        #[serde(default)]
+        signed: Signed,
+    },
     Revise { path: String },
     Obsolete { path: String, obsolete: bool },
     /// Changes design properties (as `vault::Vault::edit_properties`) and checks that in.
-    Properties { path: String, name: Option<String>, properties: Vec<(String, Option<String>)>, comment: String },
+    /// `signed`: for a design signed in SolidCraft.
+    Properties {
+        path: String,
+        name: Option<String>,
+        properties: Vec<(String, Option<String>)>,
+        comment: String,
+        #[serde(default)]
+        signed: Signed,
+    },
     CreateFolder { path: String },
     DeleteFolder { path: String },
     /// A reference image (uploaded as `hash`), new or replaced.
@@ -201,6 +221,21 @@ impl Action {
     }
 }
 
+/// What an action may do to a design signed in SolidCraft (0.51) when the change would leave its
+/// signature covering only the version before (`vault::Signed`). A server from 0.51 on refuses
+/// such a change unless asked; one before ignores the field, so the client asks `Keep` only of a
+/// 0.51 server (`remote::Client::act`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Signed {
+    #[default]
+    Refuse,
+    /// Releasing: record the release without writing the revision into the file.
+    Keep,
+    /// Change it anyway.
+    Unsign,
+}
+
 /// The outcome of an [`Action`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Done {
@@ -211,6 +246,9 @@ pub struct Done {
     /// After a move: designs whose links were updated. After a release or a properties edit:
     /// designs whose link fingerprints were brought up to date (SolidCraft 0.41).
     pub updated: Vec<String>,
+    /// Designs signed in SolidCraft whose link fingerprints were left as they were (0.51).
+    #[serde(default)]
+    pub left_signed: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

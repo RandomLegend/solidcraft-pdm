@@ -59,6 +59,12 @@ enum Command {
         /// The revision (default: the one the design already has if never released, else the next)
         #[arg(long)]
         revision: Option<String>,
+        /// A design signed in SolidCraft: record the release without writing the revision into it
+        #[arg(long, conflicts_with = "unsign")]
+        keep_signature: bool,
+        /// A design signed in SolidCraft: write the revision anyway (its signature then covers the version before)
+        #[arg(long)]
+        unsign: bool,
     },
     /// Take a released design back to work in progress
     Revise { file: PathBuf },
@@ -78,6 +84,9 @@ enum Command {
         /// Check the change in as a new version
         #[arg(long)]
         check_in: bool,
+        /// A design signed in SolidCraft: change it anyway (its signature then covers the version before)
+        #[arg(long)]
+        unsign: bool,
     },
     /// Show or set the vault's revision scheme (letters: A, B, C…; numbers: 01, 02…)
     Scheme { scheme: Option<String> },
@@ -88,7 +97,13 @@ enum Command {
     /// Save a copy of a version elsewhere, leaving the working file alone
     Export { file: PathBuf, version: u32, out: PathBuf },
     /// Move or rename a design, keeping its history
-    Mv { from: PathBuf, to: PathBuf },
+    Mv {
+        from: PathBuf,
+        to: PathBuf,
+        /// Update the links in designs signed in SolidCraft too (their signatures then cover the version before)
+        #[arg(long)]
+        unsign: bool,
+    },
     /// Attach a missing design's history to the file it was moved to
     Relink { missing: PathBuf, to: PathBuf },
 }
@@ -144,16 +159,17 @@ fn run(command: Command) -> Result {
             Ok(())
         }
         Command::Log { file } => log(&file),
-        Command::Release { file, message, revision } => {
+        Command::Release { file, message, revision, keep_signature, unsign } => {
             let mut vault = Vault::discover(".")?;
             let path = vault.relative(&file)?;
             let revision = match revision {
                 Some(r) => r,
                 None => vault.suggested_revision(&path)?,
             };
-            let r = vault.release_as(&path, &revision, &message)?;
+            let r = vault.release_with(&path, &revision, &message, signed_choice(keep_signature, unsign)).map_err(|e| flag_hint(e, "--keep-signature or --unsign"))?;
             println!("{path}: released revision {} (v{})", r.revision, r.version);
             print_link_updates(&vault.take_link_updates());
+            print_left_signed(&vault.take_left_signed());
             Ok(())
         }
         Command::Revise { file } => {
@@ -170,7 +186,7 @@ fn run(command: Command) -> Result {
             println!("{path}: {}", if undo { "work in progress" } else { "obsolete" });
             Ok(())
         }
-        Command::Props { file, set, name, check_in } => props(&file, &set, name.as_deref(), check_in),
+        Command::Props { file, set, name, check_in, unsign } => props(&file, &set, name.as_deref(), check_in, signed_choice(false, unsign)),
         Command::Scheme { scheme } => {
             let mut vault = Vault::discover(".")?;
             match scheme.as_deref() {
@@ -205,10 +221,10 @@ fn run(command: Command) -> Result {
             println!("{path} v{version} saved as {}", out.display());
             Ok(())
         }
-        Command::Mv { from, to } => {
+        Command::Mv { from, to, unsign } => {
             let mut vault = Vault::discover(".")?;
             let (from, to) = (vault.relative(&from)?, vault.relative(&to)?);
-            let report = vault.rename(&from, &to)?;
+            let report = vault.rename_with(&from, &to, signed_choice(false, unsign)).map_err(|e| flag_hint(e, "--unsign"))?;
             println!("{from} → {to}");
             for u in &report.updated {
                 match u.version {
@@ -219,6 +235,7 @@ fn run(command: Command) -> Result {
             for (path, e) in &report.failed {
                 eprintln!("  links NOT updated in {path}: {e}");
             }
+            print_left_signed(&report.left_signed);
             Ok(())
         }
         Command::Relink { missing, to } => {
@@ -289,7 +306,38 @@ fn print_link_updates(updates: &[vault::LinkUpdate]) {
     }
 }
 
-fn props(file: &Path, set: &[String], name: Option<&str>, check_in: bool) -> Result {
+/// A refusal to change a signed design, naming the flags that choose.
+fn flag_hint(e: vault::Error, flags: &str) -> Box<dyn std::error::Error> {
+    match e {
+        vault::Error::Signed(_) => format!("{e} ({flags})").into(),
+        e => e.into(),
+    }
+}
+
+/// What the flags say to do to a design signed in SolidCraft.
+fn signed_choice(keep_signature: bool, unsign: bool) -> vault::Signed {
+    match (keep_signature, unsign) {
+        (_, true) => vault::Signed::Unsign,
+        (true, _) => vault::Signed::Keep,
+        _ => vault::Signed::Refuse,
+    }
+}
+
+fn protocol_signed(signed: vault::Signed) -> protocol::Signed {
+    match signed {
+        vault::Signed::Refuse => protocol::Signed::Refuse,
+        vault::Signed::Keep => protocol::Signed::Keep,
+        vault::Signed::Unsign => protocol::Signed::Unsign,
+    }
+}
+
+fn print_left_signed(left: &[String]) {
+    for path in left {
+        println!("  links left as signed in {path} (Update Links there in SolidCraft and save signed)");
+    }
+}
+
+fn props(file: &Path, set: &[String], name: Option<&str>, check_in: bool, signed: vault::Signed) -> Result {
     let mut vault = Vault::discover(".")?;
     let path = vault.relative(file)?;
     if !set.is_empty() || name.is_some() {
@@ -301,8 +349,9 @@ fn props(file: &Path, set: &[String], name: Option<&str>, check_in: bool) -> Res
             }
             values.push((key, Some(value)));
         }
-        vault.edit_properties(&path, name, &values)?;
+        vault.edit_properties_with(&path, name, &values, signed).map_err(|e| flag_hint(e, "--unsign"))?;
         print_link_updates(&vault.take_link_updates());
+        print_left_signed(&vault.take_left_signed());
         if check_in {
             match vault.check_in(&path, "Edited properties") {
                 Ok(v) => println!("{path}: v{}", v.number),
@@ -385,6 +434,7 @@ fn diff(file: &Path, from: &str, to: &str) -> Result {
     }
     changes("Components", &c.components);
     changes("Links", &c.links);
+    changes("Drawings", &c.drawings);
     if !c.other.is_empty() {
         println!("Also changed: {}", c.other.join(", "));
     }
@@ -423,7 +473,7 @@ fn info(file: &Path) -> Result {
     row("name", d.name.as_deref());
     let drawing = d.kind == scformat::Kind::Drawing;
     if drawing {
-        row("kind", Some("drawing"));
+        row("kind", Some(if d.links.is_empty() { "drawing template" } else { "drawing" }));
     }
     row("stored as", Some(encoding(&d)));
     row("format", Some(d.format.as_deref().unwrap_or("(pre-format legacy)")));
@@ -451,6 +501,14 @@ fn info(file: &Path) -> Result {
     for key in m.extensions.keys() {
         row("tool data", Some(key));
     }
+    if let Some(s) = &d.signature {
+        let state = match (&s.unreadable, s.covers) {
+            (Some(why), _) => format!("unreadable: {why}"),
+            (None, true) => "covers the file as it is (not checked; SolidCraft's file.verify checks it)".to_owned(),
+            (None, false) => "covers an earlier version of the file".to_owned(),
+        };
+        row("signature", Some(&format!("{}, {} signed saves, {state}", s.label(), s.records)));
+    }
     let folder = file.parent().unwrap_or(Path::new(""));
     for link in &d.links {
         let status = if folder.join(&link.path).exists() { "" } else { "  (missing)" };
@@ -459,6 +517,17 @@ fn info(file: &Path) -> Result {
         } else {
             let component = d.components.iter().find(|c| c.id == link.component).map_or("?", |c| c.name.as_str());
             println!("{:<14}{component} → {}{status}", "link", link.path);
+        }
+    }
+    // The drawings the design holds (SolidCraft 0.51), and what each draws.
+    for drawing in &d.drawings {
+        let name = drawing.name.as_deref().unwrap_or(&drawing.id);
+        let sheets = if drawing.sheet_count == 1 { "1 sheet".to_owned() } else { format!("{} sheets", drawing.sheet_count) };
+        let itself = if drawing.draws_itself { ", of this design" } else { "" };
+        println!("{:<14}{name} ({sheets}{itself})", "drawing");
+        for source in &drawing.sources {
+            let status = if folder.join(&source.path).exists() { "" } else { "  (missing)" };
+            println!("{:<14}  draws {}{status}", "", source.path);
         }
     }
     if let Ok(vault) = Vault::discover(folder.canonicalize().unwrap_or_default()) {
@@ -556,7 +625,13 @@ enum RemoteCommand {
         message: String,
     },
     /// Move or rename on the server (links are updated)
-    Mv { from: PathBuf, to: PathBuf },
+    Mv {
+        from: PathBuf,
+        to: PathBuf,
+        /// Update the links in designs signed in SolidCraft too
+        #[arg(long)]
+        unsign: bool,
+    },
     /// Release a design on the server
     Release {
         file: PathBuf,
@@ -564,6 +639,12 @@ enum RemoteCommand {
         revision: String,
         #[arg(short, long, default_value = "")]
         message: String,
+        /// A design signed in SolidCraft: record the release without writing the revision into it
+        #[arg(long, conflicts_with = "unsign")]
+        keep_signature: bool,
+        /// A design signed in SolidCraft: write the revision anyway
+        #[arg(long)]
+        unsign: bool,
     },
     /// A design's versions on the server
     Log { file: PathBuf },
@@ -675,23 +756,26 @@ fn remote_command(command: RemoteCommand) -> Result {
             let v = ws.add(&path, &message)?;
             println!("{path}: v{}", v.number);
         }
-        RemoteCommand::Mv { from, to } => {
+        RemoteCommand::Mv { from, to, unsign } => {
             let (from, to) = (ws.relative(&from)?, ws.relative(&to)?);
-            let updated = ws.move_file(&from, &to)?;
+            let done = ws.move_file_with(&from, &to, protocol_signed(signed_choice(false, unsign)))?;
             println!("{from} -> {to}");
-            for u in updated {
+            for u in &done.updated {
                 println!("  links updated in {u}");
             }
+            print_left_signed(&done.left_signed);
         }
-        RemoteCommand::Release { file, revision, message } => {
+        RemoteCommand::Release { file, revision, message, keep_signature, unsign } => {
             let path = ws.relative(&file)?;
-            let done = ws.act_on_design(&path, protocol::Action::Release { path: path.clone(), revision, note: message })?;
+            let signed = protocol_signed(signed_choice(keep_signature, unsign));
+            let done = ws.act_on_design(&path, protocol::Action::Release { path: path.clone(), revision, note: message, signed })?;
             if let Some(r) = done.release {
                 println!("{path}: released revision {} (v{})", r.revision, r.version);
             }
             for u in &done.updated {
                 println!("  link fingerprint brought up to date in {u}");
             }
+            print_left_signed(&done.left_signed);
         }
         RemoteCommand::Log { file } => {
             let path = ws.relative(&file)?;

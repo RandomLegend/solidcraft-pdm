@@ -443,3 +443,180 @@ fn a_link_read_again_shows_in_a_comparison_and_a_link_without_a_fingerprint_gets
     let edited = scformat::edit_document(old, |doc| info.links[0].set_file_sha256(doc, "ab")).unwrap();
     assert_eq!(edited, old.to_vec());
 }
+
+/// Designs SolidCraft 0.51 saved (`fixtures/sc051`, its README).
+#[test]
+fn reads_an_assembly_solidcraft_051_saved() {
+    let info = scformat::read_file(fixture("sc051/asm/bench.sc")).unwrap();
+    assert_eq!((info.kind, info.encoding, info.format_version()), (scformat::Kind::Design, Encoding::Container, Some(74)));
+    let placed: Vec<(u64, Option<&str>)> = info.occurrences.iter().map(|o| (o.component, o.bom_type.as_deref())).collect();
+    assert_eq!(placed, [(1, None), (1, None), (1, Some("reference")), (6, None), (9, None)]);
+    let plate = info.components.iter().find(|c| c.id == 1).unwrap();
+    let types: Vec<scformat::BomType> = info.occurrences.iter().filter(|o| o.component == 1).map(|o| o.bom_type(plate)).collect();
+    assert_eq!(types, [scformat::BomType::Normal, scformat::BomType::Normal, scformat::BomType::Reference]);
+    let link = info.links.iter().find(|l| l.component == 1).unwrap();
+    let took = link.inherited_metadata.as_ref().unwrap();
+    assert_eq!((took["part_number"].as_str(), took["revision"].as_str(), took["finish"].as_str()), (Some("PL-100"), Some("A"), Some("anodised, black")));
+    // Its drawing draws the assembly itself: no other file.
+    assert_eq!(info.drawings.len(), 1);
+    let drawing = &info.drawings[0];
+    assert_eq!((drawing.name.as_deref(), drawing.format.as_deref(), drawing.sheet_count), (Some("Bench GA"), Some("solidcraft-drawing/11"), 1));
+    assert!(drawing.draws_itself && drawing.sources.is_empty());
+    assert!(info.has_model());
+}
+
+#[test]
+fn reads_the_drawings_a_design_holds_in_a_container_and_in_plain_json() {
+    let held = scformat::read_file(fixture("sc051/drawings/parts-dwg.sc")).unwrap();
+    assert_eq!((held.encoding, held.metadata.part_number.as_deref()), (Encoding::Container, Some("DWG-10")));
+    assert!(!held.has_model(), "only drawings");
+    assert!(held.links.is_empty(), "a drawing's sources are not links of the design's components");
+    let drawings: Vec<(&str, Vec<&str>, Option<&str>)> = held
+        .drawings
+        .iter()
+        .map(|d| (d.name.as_deref().unwrap(), d.sources.iter().map(|s| s.path.as_str()).collect(), d.properties.part_number.as_deref()))
+        .collect();
+    assert_eq!(drawings, [("Bracket drawing", vec!["../parts/bracket.sc"], None), ("Plate drawing", vec!["../parts/plate.sc"], Some("PL-100"))]);
+    let source = &held.drawings[1].sources[0];
+    assert_eq!((source.component, source.drawing.as_deref()), (0, Some("dz56zq9nmgc1d")));
+    assert_eq!(held.drawing_sources().count(), 2);
+
+    let json = scformat::read_file(fixture("sc051/drawings/bracket-dwg.sc")).unwrap();
+    assert_eq!(json.encoding, Encoding::Json);
+    assert_eq!(json.drawings.len(), 1);
+    assert_eq!(json.drawings[0].sources[0].path, "../parts/bracket.sc");
+    assert!(!json.drawings[0].draws_itself);
+
+    // A template: a drawing file of its own, drawing nothing.
+    let template = scformat::read_file(fixture("sc051/templates/company.scdwg")).unwrap();
+    assert_eq!((template.kind, template.format_version(), template.links.len()), (scformat::Kind::Drawing, Some(11), 0));
+}
+
+#[test]
+fn edits_the_sources_of_drawings_a_design_holds_and_keeps_the_rest() {
+    for name in ["sc051/drawings/parts-dwg.sc", "sc051/drawings/bracket-dwg.sc"] {
+        let bytes = std::fs::read(fixture(name)).unwrap();
+        let info = scformat::read(Cursor::new(bytes.clone())).unwrap();
+        let source = info.drawing_sources().find(|s| s.path == "../parts/bracket.sc").unwrap().clone();
+        let edited = scformat::edit_document(&bytes, |doc| source.set_path(doc, "../parts/old/bracket.sc")).unwrap();
+        let after = scformat::read(Cursor::new(edited.clone())).unwrap();
+        let paths: Vec<&str> = after.drawing_sources().map(|s| s.path.as_str()).collect();
+        let want: Vec<&str> = info.drawing_sources().map(|s| if s.path == "../parts/bracket.sc" { "../parts/old/bracket.sc" } else { s.path.as_str() }).collect();
+        assert_eq!(paths, want, "{name}");
+        // Nothing else moved: the design and the drawings are as they were but for that path.
+        let mut doc = scformat::read_document(&edited).unwrap();
+        let before = scformat::read_document(&bytes).unwrap();
+        let i = before["drawings"].as_array().unwrap().iter().position(|d| d["id"] == source.drawing.as_deref().unwrap()).unwrap();
+        doc["drawings"][i]["sources"][0]["path"] = "../parts/bracket.sc".into();
+        assert_eq!(doc, before, "{name}");
+        let compared = scformat::compare::compare(&bytes, &edited).unwrap();
+        let drawing = info.drawings.iter().find(|d| d.id == source.drawing.as_deref().unwrap()).unwrap().name.clone().unwrap();
+        assert_eq!(compared.drawings, [scformat::compare::Change { what: drawing.clone(), before: Some(drawing.clone()), after: Some(format!("{drawing} (changed)")) }]);
+        assert!(compared.other.is_empty(), "{:?}", compared.other);
+    }
+    // In a container, the drawing's own entry is written again; the document and the other
+    // drawing are copied as they were.
+    let bytes = std::fs::read(fixture("sc051/drawings/parts-dwg.sc")).unwrap();
+    let info = scformat::read(Cursor::new(bytes.clone())).unwrap();
+    let source = info.drawing_sources().find(|s| s.path == "../parts/bracket.sc").unwrap().clone();
+    let edited = scformat::edit_document(&bytes, |doc| source.set_path(doc, "x.sc")).unwrap();
+    let entries = |bytes: &[u8]| -> Vec<(String, u32)> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
+        (0..zip.len()).map(|i| zip.by_index_raw(i).map(|e| (e.name().to_owned(), e.crc32())).unwrap()).collect()
+    };
+    let (was, now) = (entries(&bytes), entries(&edited));
+    let changed: Vec<&str> = was.iter().zip(&now).filter(|(a, b)| a != b).map(|(a, _)| a.0.as_str()).collect();
+    assert_eq!(was.iter().map(|e| &e.0).collect::<Vec<_>>(), now.iter().map(|e| &e.0).collect::<Vec<_>>(), "same entries, same order");
+    assert_eq!(changed, [format!("drawings/{}.json", source.drawing.as_deref().unwrap())]);
+    // An edit can't drop the drawings.
+    let dropped = scformat::edit_document(&bytes, |doc| drop(doc.as_object_mut().unwrap().shift_remove("drawings")));
+    assert!(matches!(dropped, Err(Error::Edit(_))));
+}
+
+#[test]
+fn a_linked_component_takes_the_designs_new_properties_as_update_links_does() {
+    let bytes = std::fs::read(fixture("sc051/asm/bench.sc")).unwrap();
+    let info = scformat::read(Cursor::new(bytes.clone())).unwrap();
+    let link = info.links.iter().find(|l| l.component == 1).unwrap().clone();
+    // The plate is released as B and its description changed; the assembly set its own
+    // description for the plate before.
+    let edited = scformat::edit_document(&bytes, |doc| {
+        let plate = doc["components"].as_array_mut().unwrap().iter_mut().find(|c| c["id"] == 1).unwrap();
+        plate["metadata"]["description"] = "Plate, as fitted".into();
+    })
+    .unwrap();
+    let source = serde_json::json!({"part_number": "PL-100", "revision": "B", "description": "Base plate, 5 mm"});
+    let edited = scformat::edit_document(&edited, |doc| link.inherit_metadata(doc, source.as_object().unwrap())).unwrap();
+    let doc = scformat::read_document(&edited).unwrap();
+    let plate = doc["components"].as_array().unwrap().iter().find(|c| c["id"] == 1).unwrap();
+    assert_eq!(
+        plate["metadata"],
+        serde_json::json!({"description": "Plate, as fitted", "part_number": "PL-100", "revision": "B"}),
+        "the revision follows, the assembly's own description stays, the finish the design dropped goes"
+    );
+    assert_eq!(doc["links"]["1"]["inherited_metadata"], serde_json::json!({"description": "Base plate, 5 mm", "part_number": "PL-100", "revision": "B"}));
+
+    // A design saved before format 63 is left as it was.
+    let old = std::fs::read(fixture("sc041/asm/bench.sc")).unwrap();
+    let old_link = scformat::read(Cursor::new(old.clone())).unwrap().links[0].clone();
+    assert_eq!(old_link.inherited_metadata, None);
+    assert_eq!(scformat::edit_document(&old, |doc| old_link.inherit_metadata(doc, source.as_object().unwrap())).unwrap(), old);
+}
+
+#[test]
+fn a_damaged_drawings_field_is_passed_over_not_a_failed_read() {
+    for drawings in ["null", "{}", "7", r#"[5, {"id": "a", "sources": [{"id": "s", "path": "p.sc"}]}, {"name": "no id"}]"#] {
+        let json = format!(r#"{{"format": "solidcraft/74", "name": "x", "drawings": {drawings}}}"#);
+        let info = scformat::read(Cursor::new(json.into_bytes())).unwrap();
+        assert!(info.drawings.len() <= 1, "{drawings}");
+    }
+}
+
+/// Signed designs (`fixtures/sc051`, its README): SolidCraft's `file.verify` calls both valid.
+#[test]
+fn reads_who_signed_a_design_and_whether_the_signature_covers_it() {
+    let gpg = scformat::read_file(fixture("sc051/asm/bench-signed.sc")).unwrap();
+    let signature = gpg.signature.clone().unwrap();
+    assert_eq!(
+        (signature.records, signature.covers, signature.method.as_deref(), signature.signer.as_deref()),
+        (1, true, Some("openpgp"), Some("PDM Test Signer <signer@example.invalid>"))
+    );
+    assert!(gpg.signed_as_is());
+    assert_eq!(signature.label(), "signed by PDM Test Signer <signer@example.invalid>");
+
+    let cose = scformat::read_file(fixture("sc051/parts/bracket-signed.sc")).unwrap().signature.unwrap();
+    assert_eq!((cose.covers, cose.method.as_deref(), cose.signer.as_deref()), (true, Some("ed25519"), Some("Test Signer")));
+    assert!(scformat::read_file(fixture("sc051/parts/bracket.sc")).unwrap().signature.is_none(), "unsigned");
+
+    // Any change the PDM makes leaves the signature covering the version before: SolidCraft
+    // then says "not covered".
+    let bytes = std::fs::read(fixture("sc051/asm/bench-signed.sc")).unwrap();
+    let edited = scformat::edit_document(&bytes, |doc| doc["metadata"]["revision"] = "B".into()).unwrap();
+    let after = scformat::read(Cursor::new(edited)).unwrap().signature.unwrap();
+    assert_eq!((after.records, after.covers), (1, false));
+    // A changed cache doesn't count: it isn't signed.
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut source = zip::ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+    for i in 0..source.len() {
+        let entry = source.by_index_raw(i).unwrap();
+        if entry.name() == "cache/thumbnail.png" {
+            drop(entry);
+            zip.start_file("cache/thumbnail.png", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(PNG).unwrap();
+        } else {
+            zip.raw_copy_file(entry).unwrap();
+        }
+    }
+    let recached = scformat::read(Cursor::new(zip.finish().unwrap().into_inner())).unwrap();
+    assert!(recached.signed_as_is());
+}
+
+#[test]
+fn a_damaged_signature_entry_reads_as_unreadable_not_a_failed_read() {
+    for log in [&b"not cbor"[..], &[0xa1, 0x61, b'v', 0x02], &[]] {
+        let bytes = container(&[("container.json", CONTAINER_JSON), ("document.json", br#"{"format":"solidcraft/74"}"#), ("provenance/log.cbor", log)]);
+        let signature = scformat::read(bytes).unwrap().signature.unwrap();
+        // Unreadable is not unsigned: the PDM asks before changing it, as for a valid signature.
+        assert!(signature.covers && signature.unreadable.is_some(), "{log:?}");
+    }
+}

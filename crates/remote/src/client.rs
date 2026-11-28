@@ -24,6 +24,22 @@ pub enum Error {
     Local(String),
 }
 
+/// Whether a server of `version` (`0.51.0`) honours `signed` (from 0.51 on).
+fn knows_signed_designs(version: &str) -> bool {
+    let mut parts = version.split(['.', '-']).map(|p| p.parse::<u64>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    (major, minor) >= (0, 51)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn servers_from_051_on_know_signed_designs() {
+        assert!(super::knows_signed_designs("0.51.0") && super::knows_signed_designs("0.52.3") && super::knows_signed_designs("1.0.0"));
+        assert!(!super::knows_signed_designs("0.41.0") && !super::knows_signed_designs("0.2.7") && !super::knows_signed_designs("x"));
+    }
+}
+
 impl Error {
     /// The server's error code, if it was the server that refused.
     pub fn code(&self) -> Option<ErrorCode> {
@@ -139,6 +155,16 @@ impl Client {
     }
 
     pub fn act(&self, vault: &str, action: &Action) -> Result<Done> {
+        // A server before 0.51 ignores `signed`: asked to keep a signature, it would write the
+        // revision into the file. Ask that only of a server that knows it.
+        if matches!(action, Action::Release { signed: protocol::Signed::Keep, .. }) {
+            let version = self.info()?.version;
+            if !knows_signed_designs(&version) {
+                return Err(Error::Local(format!(
+                    "the server runs {version}, which can't release a signed design without changing it: update the server to 0.51 or newer"
+                )));
+            }
+        }
         self.json(self.authed(self.agent.post(self.vault_endpoint(vault, action.name()))).send_json(action))
     }
 

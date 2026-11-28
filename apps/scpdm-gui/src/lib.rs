@@ -14,3 +14,4 @@ mod search;
 pub mod theme;
 mod themes;
 mod update;
+mod verify;

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>PDF drawing</title>
+  <path d="M14 6L40 6L52 18L52 56Q52 58 50 58L14 58Q12 58 12 56L12 8Q12 6 14 6Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M40 6L40 16Q40 18 42 18L52 18" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <rect x="18" y="24" width="28" height="28" fill="#ffffff" stroke="#236ead" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M30 52L30 44L46 44" fill="none" stroke="#236ead" stroke-width="2.2" stroke-linejoin="round"/>
+  <rect x="22" y="29" width="9" height="9" fill="#b9ddf8" stroke="#328bd3" stroke-width="1.8"/>
+  <path d="M35 33.5L42 33.5" stroke="#328bd3" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

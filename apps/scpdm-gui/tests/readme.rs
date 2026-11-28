@@ -299,7 +299,7 @@ fn readme_server_screenshot() {
             }
         }
     }
-    let release = |path: &str| protocol::Action::Release { path: path.into(), revision: "A".into(), note: String::new() };
+    let release = |path: &str| protocol::Action::Release { path: path.into(), revision: "A".into(), note: String::new(), signed: Default::default() };
     ben.act_on_design("Enclosures/pi4-case.solidcraft", release("Enclosures/pi4-case.solidcraft")).unwrap();
     ben.act_on_design("Hardware/hinge.solidcraft", release("Hardware/hinge.solidcraft")).unwrap();
 

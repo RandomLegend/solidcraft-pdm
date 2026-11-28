@@ -246,6 +246,10 @@ fn draw(cli: &Path, cache: &Path, hash: &str, shot: Shot, source: Source) -> Opt
         // SolidCraft's command line program draws designs only.
         return None;
     }
+    if scformat::read(std::io::Cursor::new(&bytes)).is_ok_and(|i| !i.has_model()) {
+        // Only drawings (SolidCraft 0.51): no model to draw.
+        return None;
+    }
     let tmp = cache.join("tmp");
     let design = tmp.join(format!("{key}.solidcraft"));
     let picture = tmp.join(format!("{key}.png"));

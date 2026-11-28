@@ -44,3 +44,40 @@ fn solidcraft_opens_what_the_pdm_writes() {
         assert_eq!(saved.metadata.description.as_deref(), Some("edited by the PDM"), "{name}");
     }
 }
+
+/// SolidCraft 0.51 opens and saves again what the PDM writes into its files: a drawing's source
+/// moved (a design holding drawings, as a container and as plain JSON), and an assembly's
+/// component that took its part's new properties as Update Links would.
+#[test]
+fn solidcraft_051_keeps_what_the_pdm_changes_in_drawings_and_links() {
+    let Ok(cli) = std::env::var("SOLIDCRAFT_CLI") else {
+        eprintln!("SOLIDCRAFT_CLI not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["drawings/parts-dwg.sc", "drawings/bracket-dwg.sc"] {
+        let bytes = fixture(&format!("sc051/{name}"));
+        let info = scformat::read(std::io::Cursor::new(bytes.clone())).unwrap();
+        let source = info.drawing_sources().find(|s| s.path == "../parts/bracket.sc").unwrap().clone();
+        let file = dir.path().join(name.replace('/', "-"));
+        std::fs::write(&file, scformat::edit_document(&bytes, |doc| source.set_path(doc, "../parts/old/bracket.sc")).unwrap()).unwrap();
+        let saved = resave(&cli, &file);
+        let mut paths: Vec<&str> = saved.drawing_sources().map(|s| s.path.as_str()).collect();
+        paths.sort();
+        assert!(paths.contains(&"../parts/old/bracket.sc"), "{name}: {paths:?}");
+        assert_eq!(saved.drawings.len(), info.drawings.len(), "{name}");
+    }
+
+    let bytes = fixture("sc051/asm/bench.sc");
+    let info = scformat::read(std::io::Cursor::new(bytes.clone())).unwrap();
+    let link = info.links.iter().find(|l| l.component == 1).unwrap().clone();
+    let source = serde_json::json!({"part_number": "PL-100", "revision": "B", "description": "Base plate"});
+    let file = dir.path().join("bench.sc");
+    std::fs::write(&file, scformat::edit_document(&bytes, |doc| link.inherit_metadata(doc, source.as_object().unwrap())).unwrap()).unwrap();
+    let saved = resave(&cli, &file);
+    let plate = saved.components.iter().find(|c| c.id == 1).unwrap();
+    assert_eq!(plate.metadata.revision.as_deref(), Some("B"));
+    let took = saved.links.iter().find(|l| l.component == 1).unwrap().inherited_metadata.clone().unwrap();
+    assert_eq!(took.get("revision").and_then(|v| v.as_str()), Some("B"));
+    assert_eq!(saved.occurrences.iter().filter(|o| o.bom_type.as_deref() == Some("reference")).count(), 1, "the placement's own type is kept");
+}

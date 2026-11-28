@@ -29,16 +29,19 @@ optional [team server](#team-server).
   read-only.
 - **Revisions.** Release a design as A, B, C … (or 01, 02 …): the revision is written into the
   design and the version recorded. Designs are *in progress*, *released* or *obsolete*.
-- **Production files.** Releasing makes STEP, STL and 3MF with SolidCraft and keeps them with
-  the revision, ready to save for the workshop or the printer.
+- **Production files.** Releasing makes STEP, STL and 3MF with SolidCraft, and a PDF of each
+  drawing, and keeps them with the revision, ready to save for the workshop or the printer.
 - **Properties.** Part number, description, project and more, edited right in the file, the
   same ones SolidCraft shows under *Design Properties*.
+- **Signed designs.** Designs signed in SolidCraft show who signed them, checked by SolidCraft,
+  with your trusted keys; the PDM asks before a change would leave a signature behind.
 - **Assemblies.** A bill of materials counted as SolidCraft counts it (every placement, through
   sub-assemblies, with phantom, reference, purchased and inseparable parts and standard parts;
   also as CSV), *Pack and go* into a zip that keeps the links, and a warning before releasing an
   assembly with unreleased parts.
-- **Drawings.** SolidCraft's drawings (`.scdwg`) are versioned and released like designs, list
-  the designs they draw, and keep finding them when designs move.
+- **Drawings.** The drawings a design holds (SolidCraft 0.51) are listed with what they draw,
+  versioned and released with it, saved as PDF, and keep finding what they draw when designs
+  move. Drawing templates (`.scdwg`) are kept like designs.
 
 <img src="docs/images/search.png" alt="Fuzzy search through every folder" width="100%">
 

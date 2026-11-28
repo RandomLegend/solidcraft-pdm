@@ -46,6 +46,7 @@ pub enum Icon {
     FileStep,
     FileStl,
     File3mf,
+    FilePdf,
 }
 
 impl Icon {
@@ -95,6 +96,7 @@ impl Icon {
             Icon::FileStep => own!("file-step"),
             Icon::FileStl => own!("file-stl"),
             Icon::File3mf => own!("file-3mf"),
+            Icon::FilePdf => own!("file-pdf"),
         }
     }
 }
@@ -105,6 +107,7 @@ impl Icon {
         match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
             Some("stl") => Icon::FileStl,
             Some("3mf") => Icon::File3mf,
+            Some("pdf") => Icon::FilePdf,
             _ => Icon::FileStep,
         }
     }

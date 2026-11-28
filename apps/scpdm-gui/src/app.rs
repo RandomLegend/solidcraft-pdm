@@ -74,6 +74,11 @@ struct Settings {
     draw_thumbnails: bool,
     /// Production files made when a design is released (extensions, see `export::FORMATS`).
     release_files: Vec<String>,
+    /// A PDF of each drawing a released design holds, too.
+    release_drawings: bool,
+    /// Signing keys whose signatures are shown as trusted (fingerprints), as SolidCraft's own
+    /// *Trusted signing keys*: a valid signature by another key only says which key signed.
+    trusted_keys: Vec<String>,
     /// The program each kind of production file opens in, by extension (none: the system's).
     file_apps: BTreeMap<String, launcher::FileApp>,
     /// When that was last done (Unix seconds), and a version not to point out again.
@@ -98,6 +103,8 @@ impl Default for Settings {
             auto_checkin: false,
             draw_thumbnails: true,
             release_files: crate::export::FORMATS.iter().map(|(ext, _)| (*ext).to_owned()).collect(),
+            release_drawings: true,
+            trusted_keys: Vec::new(),
             file_apps: BTreeMap::new(),
             last_update_check: 0,
             skipped_update: String::new(),
@@ -228,8 +235,13 @@ enum Dialog {
     /// Removing a deleted design for good.
     Purge { id: i64, path: String },
     /// `unreleased`: designs the assembly uses that are not released (or changed since), and why.
-    Release { path: String, revision: String, note: String, unreleased: Vec<(String, &'static str)> },
-    Properties { path: String, name: String, values: [String; 7], check_in: bool, comment: String },
+    /// `signed`: the design is signed as it is (who signed, and the revision the file says);
+    /// `keep`: keep its signature (record the release only) rather than write the revision.
+    Release { path: String, revision: String, note: String, unreleased: Vec<(String, &'static str)>, signed: Option<(String, String)>, keep: bool },
+    /// `signed`: who signed the design as it is; `unsign`: change it anyway.
+    Properties { path: String, name: String, values: [String; 7], check_in: bool, comment: String, signed: Option<String>, unsign: bool },
+    /// A move would change these designs signed as they are.
+    MoveSigned { from: String, to: String, designs: Vec<String> },
 }
 
 /// The design properties the PDM edits, in the order shown, with their labels.
@@ -297,7 +309,7 @@ enum Action {
     AskCompare { path: String, number: u32, is_working: bool },
     Restore { path: String, number: u32 },
     SaveCopy { path: String, version: Version },
-    Rename { from: String, to: String },
+    Rename { from: String, to: String, signed: vault::Signed },
     Relink { missing: String, to: String },
     PickVault,
     NewVault,
@@ -309,7 +321,7 @@ enum Action {
     CreateFolder(String),
     DeleteFolder(String),
     ShowFolder(String),
-    MoveToFolder { path: String, folder: String },
+    MoveToFolder { path: String, folder: String, signed: vault::Signed },
     ToggleColumn(ListColumn),
     /// Opens a file (a reference image) with the system's program for it.
     OpenFile(String),
@@ -330,11 +342,11 @@ enum Action {
     UploadImage(String),
     /// A conflict: keep a copy of the local file elsewhere, then get the latest version.
     KeepCopyAndGet(String),
-    Release { path: String, revision: String, note: String },
+    Release { path: String, revision: String, note: String, signed: vault::Signed },
     Revise(String),
     SetObsolete { path: String, obsolete: bool },
     AskEditProperties(String),
-    SaveProperties { path: String, name: String, values: [String; 7], check_in: bool, comment: String },
+    SaveProperties { path: String, name: String, values: [String; 7], check_in: bool, comment: String, signed: vault::Signed },
     SetScheme(vault::RevisionScheme),
     /// Adds the app to the application menu (`true`) or takes it out.
     #[cfg_attr(windows, allow(dead_code))]
@@ -363,6 +375,11 @@ enum Action {
     SaveReleaseFile(vault::ReleaseFile),
     SaveReleaseFiles(Vec<vault::ReleaseFile>),
     SetReleaseFormat { extension: String, on: bool },
+    /// Whether releasing saves the design's drawings as PDF.
+    SetReleaseDrawings(bool),
+    /// The trusted signing keys (fingerprints), as typed; `TrustKey` adds one.
+    SetTrustedKeys(Vec<String>),
+    TrustKey(String),
     SetFileApp { extension: String, app: Option<launcher::FileApp> },
     /// Opens a production file in its program (Settings > Production files).
     OpenReleaseFile(vault::ReleaseFile),
@@ -426,6 +443,11 @@ pub struct App {
     export_queue: Vec<crate::export::Request>,
     /// SolidCraft's command line program, when set (the tests); else looked for.
     solidcraft_cli: Option<PathBuf>,
+    /// Signature checks by SolidCraft, by the content checked; the one under way.
+    signature_checks: HashMap<String, (Instant, Result<crate::verify::Check, String>)>,
+    /// Actions asked for from outside the frame ([`App::act_move`]), applied with the next frame's.
+    queued: Vec<Action>,
+    checking_signature: Option<Receiver<(String, Result<crate::verify::Check, String>)>>,
     /// The settings, while they are shown.
     settings_page: Option<settings_page::SettingsPage>,
 }
@@ -476,6 +498,9 @@ impl App {
             update: None,
             installing: None,
             exporting: None,
+            signature_checks: HashMap::new(),
+            queued: Vec::new(),
+            checking_signature: None,
             export_queue: Vec::new(),
             solidcraft_cli: None,
             settings_page: None,
@@ -544,6 +569,11 @@ impl App {
     /// Whether production files are being made.
     pub fn is_exporting(&self) -> bool {
         self.exporting.is_some() || !self.export_queue.is_empty()
+    }
+
+    /// Moves or renames `from` to `to` as dropping it there or renaming it does (on the next frame).
+    pub fn act_move(&mut self, from: &str, to: &str) {
+        self.queued.push(Action::Rename { from: from.to_owned(), to: to.to_owned(), signed: vault::Signed::Refuse });
     }
 
     /// SolidCraft's command line program to make production files with (instead of looking).
@@ -615,9 +645,12 @@ impl App {
         });
     }
 
-    /// Makes the production files of a release on a worker thread (after the one under way).
-    fn make_release_files(&mut self, ctx: &egui::Context, path: &str, version: u32, revision: &str) {
-        // SolidCraft's command line program exports designs only, not drawings (0.41).
+    /// Makes the production files of a release on a worker thread (after the one under way): the
+    /// model's formats (none for a design that only holds drawings) and a PDF of each drawing.
+    /// `auto`: as a release makes them, the formats chosen in the settings (none: none); else
+    /// asked for (*Make them*), with every format when none is chosen.
+    fn make_release_files(&mut self, ctx: &egui::Context, path: &str, version: u32, revision: &str, auto: bool) {
+        // A drawing template draws nothing to make files of.
         if vault::is_drawing(std::path::Path::new(path)) {
             return;
         }
@@ -634,11 +667,30 @@ impl App {
                 return;
             }
         };
-        let formats = match self.settings.release_files.clone() {
-            f if f.is_empty() => crate::export::FORMATS.iter().map(|(ext, _)| (*ext).to_owned()).collect(),
+        let mut formats = match self.settings.release_files.clone() {
+            f if f.is_empty() && !auto => crate::export::FORMATS.iter().map(|(ext, _)| (*ext).to_owned()).collect(),
             f => f,
         };
-        let request = crate::export::Request { path: path.to_owned(), version, revision: revision.to_owned(), bytes, file: backend.absolute(path), formats };
+        let info = scformat::read(std::io::Cursor::new(&bytes)).ok();
+        if info.as_ref().is_some_and(|i| !i.has_model()) {
+            formats.clear();
+        }
+        let drawings = match &info {
+            Some(info) if self.settings.release_drawings => info
+                .drawings
+                .iter()
+                .map(|d| crate::export::DrawingRef { id: d.id.clone(), name: d.name.clone().unwrap_or_else(|| d.id.clone()) })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if formats.is_empty() && drawings.is_empty() {
+            // A release with nothing chosen for it (no formats, and no drawings to save) makes none.
+            if !auto {
+                self.info_msg(format!("{path} has nothing to make production files of: no model, and no drawings to save as PDF"));
+            }
+            return;
+        }
+        let request = crate::export::Request { path: path.to_owned(), version, revision: revision.to_owned(), bytes, file: backend.absolute(path), formats, drawings };
         self.export_queue.push(request);
         self.next_export(ctx);
     }
@@ -653,6 +705,31 @@ impl App {
         self.exporting = Some((path, crate::export::start(ctx, request, self.solidcraft_cli.clone(), solidcraft)));
     }
 
+    /// The selected design's signature, checked by SolidCraft once for each content (one at a time).
+    fn check_signature(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.checking_signature {
+            match rx.try_recv() {
+                Ok((hash, result)) => {
+                    self.signature_checks.insert(hash, (Instant::now(), result));
+                    self.checking_signature = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.checking_signature = None,
+            }
+        }
+        let Some(path) = self.selected.clone() else { return };
+        let Some(entry) = self.entry(&path).filter(|e| e.status != Status::Missing) else { return };
+        let Some(hash) = entry.hash.clone() else { return };
+        // A check that failed (no SolidCraft found, say) is tried again a minute later.
+        let done = self.signature_checks.get(&hash).is_some_and(|(at, r)| r.is_ok() || at.elapsed() < Duration::from_secs(60));
+        if done || !self.info(entry).is_some_and(|i| i.signature.is_some()) {
+            return;
+        }
+        let Some(backend) = &self.backend else { return };
+        let solidcraft = self.launcher().and_then(|l| l.command.first().map(PathBuf::from));
+        self.checking_signature = Some(crate::verify::start(ctx, backend.absolute(&path), hash, self.solidcraft_cli.clone(), solidcraft));
+    }
+
     fn poll_exports(&mut self, ctx: &egui::Context) {
         let Some((_, rx)) = &self.exporting else { return };
         let finished = match rx.try_recv() {
@@ -665,14 +742,21 @@ impl App {
             }
         };
         self.exporting = None;
-        let crate::export::Finished { path, version, revision, result } = finished;
+        let crate::export::Finished { path, version, revision, result, skipped } = finished;
         let stored = result.and_then(|files| {
+            if files.is_empty() {
+                return Ok(Vec::new());
+            }
             let backend = self.backend.as_mut().ok_or("no vault")?;
             backend.add_release_files(&path, version, &files)?;
             Ok(files.into_iter().map(|(name, _)| name).collect::<Vec<_>>())
         });
         match stored {
-            Ok(names) => self.info_msg(format!("Stored {} with revision {revision} of {path}", names.join(", "))),
+            Ok(names) if skipped.is_empty() => self.info_msg(format!("Stored {} with revision {revision} of {path}", names.join(", "))),
+            Ok(names) => {
+                let stored = if names.is_empty() { String::new() } else { format!("Stored {}; ", names.join(", ")) };
+                self.error(format!("{stored}no PDF of {}", skipped.join("; ")));
+            }
             Err(e) => self.error(format!("Production files of {path}, revision {revision}: {e}")),
         }
         self.load_history();
@@ -1343,10 +1427,17 @@ impl App {
                     Err(e) => self.error(e),
                 }
             }
-            Action::Rename { from, to } => {
-                let Some(backend) = &mut self.backend else { return };
+            Action::Rename { from, to, signed } => {
                 let to = typed_path(&to);
-                match backend.rename(&from, &to) {
+                if signed == vault::Signed::Refuse {
+                    let designs = self.signed_changed_by_move(&from, &to);
+                    if !designs.is_empty() {
+                        self.dialog = Some(Dialog::MoveSigned { from, to, designs });
+                        return;
+                    }
+                }
+                let Some(backend) = &mut self.backend else { return };
+                match backend.rename(&from, &to, signed) {
                     Ok(report) => {
                         self.report_move(&from, &to, &report);
                         self.selected = Some(to);
@@ -1386,7 +1477,13 @@ impl App {
             Action::CheckForUpdates => self.check_for_updates(ctx, true),
             Action::SetUpdateChecks(on) => self.settings.check_updates = on,
             Action::AskDelete(path) => {
-                let used_in = self.used_in(&path);
+                // The designs whose links to it, or whose drawings of it, would break.
+                let mut used_in = self.used_in(&path);
+                for (holder, _) in self.drawn_in(&path) {
+                    if !used_in.contains(&holder) {
+                        used_in.push(holder);
+                    }
+                }
                 let remote = self.backend.as_ref().is_some_and(Backend::is_remote);
                 self.dialog = Some(Dialog::Delete { path, used_in, remote });
             }
@@ -1453,26 +1550,20 @@ impl App {
                 let stem = path.rsplit_once('/').map_or(path.as_str(), |(_, n)| n);
                 let stem = stem.rsplit_once('.').map_or(stem, |(s, _)| s).to_owned();
                 let Some(out) = rfd::FileDialog::new().set_file_name(format!("{stem}.zip")).add_filter("Zip", &["zip"]).save_file() else { return };
-                let mut designs = vec![path.clone()];
-                designs.extend(crate::bom::used(&path, |p| self.links_of(p)));
-                // And the drawings of what is packed: those that draw nothing else.
-                let mut drawings: Vec<String> = Vec::new();
-                for design in &designs {
-                    for drawing in self.used_in(design).into_iter().filter(|p| vault::is_drawing(std::path::Path::new(p))) {
-                        let draws_only_packed = self.links_of(&drawing).is_some_and(|sources| sources.iter().all(|s| designs.contains(s)));
-                        if draws_only_packed && !drawings.contains(&drawing) {
-                            drawings.push(drawing);
-                        }
-                    }
-                }
-                designs.extend(drawings);
+                let designs = crate::bom::pack_list(
+                    &path,
+                    |p| self.links_of(p),
+                    |p| self.drawing_sources_of(p),
+                    |p| self.drawn_in(p).into_iter().map(|(holder, _)| holder).collect(),
+                    |p| vault::is_drawing(std::path::Path::new(p)) || self.entry(p).and_then(|e| self.info(e)).is_some_and(|i| !i.has_model()),
+                );
                 match crate::bom::pack(&backend.root(), &stem, &designs, &out) {
                     Ok(missing) if missing.is_empty() => self.info_msg(format!("Packed {} designs into {}", designs.len(), out.display())),
                     Ok(missing) => self.error(format!("Packed into {}, without {} missing: {}", out.display(), missing.len(), missing.join(", "))),
                     Err(e) => self.error(format!("Pack and go: {e}")),
                 }
             }
-            Action::MakeReleaseFiles { path, version, revision } => self.make_release_files(ctx, &path, version, &revision),
+            Action::MakeReleaseFiles { path, version, revision } => self.make_release_files(ctx, &path, version, &revision, false),
             Action::SaveReleaseFile(file) => {
                 let Some(backend) = &self.backend else { return };
                 let Some(out) = rfd::FileDialog::new().set_file_name(&file.name).save_file() else { return };
@@ -1521,6 +1612,14 @@ impl App {
                 match opened {
                     Ok(()) => self.info_msg(format!("Opened {}{}", file.name, app.map_or(String::new(), |a| format!(" in {}", a.name)))),
                     Err(e) => self.error(format!("Could not open {}: {e}", file.name)),
+                }
+            }
+            Action::SetReleaseDrawings(on) => self.settings.release_drawings = on,
+            Action::SetTrustedKeys(keys) => self.settings.trusted_keys = keys,
+            Action::TrustKey(key) => {
+                if !crate::verify::is_trusted(&key, &self.settings.trusted_keys) {
+                    self.info_msg(format!("Signatures by key {} are shown as trusted (Settings > Signatures)", crate::verify::short_key(&key)));
+                    self.settings.trusted_keys.push(crate::verify::normal_key(&key));
                 }
             }
             Action::SetReleaseFormat { extension, on } => {
@@ -1635,17 +1734,23 @@ impl App {
             Action::AskRelease(path) => {
                 let revision = self.lifecycle.as_ref().map(|(_, suggested)| suggested.clone()).unwrap_or_default();
                 let unreleased = self.unreleased_parts(&path);
-                self.dialog = Some(Dialog::Release { path, revision, note: String::new(), unreleased });
+                let signed = self
+                    .entry(&path)
+                    .and_then(|e| self.info(e))
+                    .filter(|i| i.signed_as_is())
+                    .map(|i| (i.signature.as_ref().map(|s| s.label()).unwrap_or_default(), i.metadata.revision.clone().unwrap_or_default()));
+                self.dialog = Some(Dialog::Release { path, revision, note: String::new(), unreleased, signed, keep: true });
             }
-            Action::Release { path, revision, note } => {
+            Action::Release { path, revision, note, signed } => {
                 let Some(backend) = &mut self.backend else { return };
-                match backend.release_as(&path, &revision, &note) {
-                    Ok(r) => {
-                        self.info_msg(format!("Released {path} as revision {} (v{})", r.revision, r.version));
+                match backend.release_as(&path, &revision, &note, signed) {
+                    Ok((r, left_signed)) => {
+                        let kept = if signed == vault::Signed::Keep { "; the file keeps its signature" } else { "" };
+                        self.info_msg(format!("Released {path} as revision {} (v{}){kept}{}", r.revision, r.version, left_signed_note(&left_signed)));
                         self.load_history();
                         self.start_scan(ctx);
-                        if !self.settings.release_files.is_empty() {
-                            self.make_release_files(ctx, &path, r.version, &r.revision);
+                        if !self.settings.release_files.is_empty() || self.settings.release_drawings {
+                            self.make_release_files(ctx, &path, r.version, &r.revision, true);
                         }
                     }
                     Err(e) => self.error(e),
@@ -1681,19 +1786,20 @@ impl App {
                         let values = [&m.part_number, &m.revision, &m.project, &m.description, &m.author, &m.organization, &m.license]
                             .map(|v| v.clone().unwrap_or_default());
                         let name = info.name.clone().unwrap_or_default();
-                        self.dialog = Some(Dialog::Properties { path, name, values, check_in: true, comment: "Edited properties".into() });
+                        let signed = info.signed_as_is().then(|| info.signature.as_ref().map(|s| s.label()).unwrap_or_default());
+                        self.dialog = Some(Dialog::Properties { path, name, values, check_in: true, comment: "Edited properties".into(), signed, unsign: false });
                     }
                     Err(e) => self.error(format!("{path}: {e}")),
                 }
             }
-            Action::SaveProperties { path, name, values, check_in, comment } => {
+            Action::SaveProperties { path, name, values, check_in, comment, signed } => {
                 let Some(backend) = &mut self.backend else { return };
                 let properties: Vec<(&str, Option<&str>)> =
                     EDITABLE.iter().zip(&values).map(|((key, _), v)| (*key, Some(v.as_str()))).collect();
-                let result = backend.save_properties(&path, &name, &properties, check_in.then_some(comment.as_str()));
+                let result = backend.save_properties(&path, &name, &properties, check_in.then_some(comment.as_str()), signed);
                 match result {
-                    Ok(Some(n)) => self.info_msg(format!("Saved the properties of {path} (v{n})")),
-                    Ok(None) => self.info_msg(format!("Saved the properties of {path}")),
+                    Ok((Some(n), left)) => self.info_msg(format!("Saved the properties of {path} (v{n}){}", left_signed_note(&left))),
+                    Ok((None, left)) => self.info_msg(format!("Saved the properties of {path}{}", left_signed_note(&left))),
                     Err(e) => self.error(e),
                 }
                 self.load_history();
@@ -1766,9 +1872,18 @@ impl App {
                     Err(e) => self.error(e),
                 }
             }
-            Action::MoveToFolder { path, folder } => {
+            Action::MoveToFolder { path, folder, signed } => {
+                if signed == vault::Signed::Refuse {
+                    let name = path.rsplit_once('/').map_or(path.as_str(), |(_, n)| n);
+                    let to = if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
+                    let designs = self.signed_changed_by_move(&path, &to);
+                    if !designs.is_empty() && to != path {
+                        self.dialog = Some(Dialog::MoveSigned { from: path, to, designs });
+                        return;
+                    }
+                }
                 let Some(backend) = &mut self.backend else { return };
-                match backend.move_to_folder(&path, &folder) {
+                match backend.move_to_folder(&path, &folder, signed) {
                     Ok(report) if report.to == path => {}
                     Ok(report) => {
                         let place = if folder.is_empty() { "the top level".to_owned() } else { folder };
@@ -1973,6 +2088,7 @@ impl App {
                 .collect();
             msg.push_str(&format!("; links updated in {}", names.join(", ")));
         }
+        msg.push_str(&left_signed_note(&report.left_signed));
         if report.failed.is_empty() {
             self.info_msg(msg);
         } else {
@@ -2569,7 +2685,9 @@ impl App {
                             let props = info.map(|i| &i.metadata);
                             let name = info.and_then(|i| i.name.clone()).or_else(|| latest.and_then(|v| v.name.clone()));
                             let date = if date_in_name { e.modified.map(system_time) } else { None };
-                            let sub = [name, Some(folder.to_owned()), date].into_iter().flatten().collect();
+                            // As SolidCraft's Home list tags them (not checked).
+                            let signed = info.and_then(|i| i.signature.as_ref()).map(|s| if s.covers { "signed" } else { "signed earlier" }.to_owned());
+                            let sub = [name, signed, Some(folder.to_owned()), date].into_iter().flatten().collect();
                             let description = info.and_then(|i| i.metadata.description.as_deref()).filter(|_| show_description);
                             let cells = columns
                                 .iter()
@@ -2691,7 +2809,7 @@ impl App {
                                 for target in std::iter::once("").chain(folders.iter().map(String::as_str)) {
                                     let label = if target.is_empty() { "Top level" } else { target };
                                     if ui.add_enabled(target != folder, egui::Button::new(label)).clicked() {
-                                        actions.push(Action::MoveToFolder { path: path.to_owned(), folder: target.to_owned() });
+                                        actions.push(Action::MoveToFolder { path: path.to_owned(), folder: target.to_owned(), signed: vault::Signed::Refuse });
                                         ui.close();
                                     }
                                 }
@@ -2808,6 +2926,16 @@ impl App {
                 if let Some(v) = &latest {
                     theme::pill(ui, &format!("v{} of {}", v.number, self.history.len()), t.label, t.panel_header);
                 }
+                if let Some(signature) = info.as_ref().and_then(|i| i.signature.as_ref()) {
+                    let check = entry.hash.as_ref().and_then(|h| self.signature_checks.get(h)).and_then(|(_, c)| c.as_ref().ok());
+                    match check.map(|c| c.status.as_str()) {
+                        Some("valid") => theme::pill(ui, "Signed", t.ok, t.ok_bg),
+                        Some("invalid") => theme::pill(ui, "Signature not valid", t.error, t.error_bg),
+                        Some("not_covered") => theme::pill(ui, "Changed since signed", t.warning, t.warning_bg),
+                        _ if signature.covers => theme::pill(ui, "Signed", t.label, t.panel_header),
+                        _ => theme::pill(ui, "Changed since signed", t.warning, t.warning_bg),
+                    };
+                }
             });
             if let Some((lifecycle, next)) = self.lifecycle.clone() {
                 lifecycle_ui(ui, &entry, &lifecycle, &next, held.as_deref(), actions);
@@ -2905,6 +3033,9 @@ impl App {
             egui::CollapsingHeader::new(RichText::new("Properties").font(theme::semibold(size::HEADING))).default_open(true).show(ui, |ui| {
                 properties(ui, &entry, info.as_ref(), latest.as_ref());
             });
+            if let Some(signature) = info.as_ref().and_then(|i| i.signature.clone()) {
+                self.signature_ui(ui, &entry, &signature, actions);
+            }
             if let Some((lifecycle, _)) = &self.lifecycle {
                 if !lifecycle.releases.is_empty() && !vault::is_drawing(std::path::Path::new(&entry.path)) {
                     let exporting = self.exporting.as_ref().is_some_and(|(p, _)| *p == entry.path)
@@ -2932,24 +3063,50 @@ impl App {
                             }
                         });
                 }
+                if !info.drawings.is_empty() {
+                    egui::CollapsingHeader::new(RichText::new(format!("Drawings ({})", info.drawings.len())).font(theme::semibold(size::HEADING)))
+                        .id_salt("drawings")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for drawing in &info.drawings {
+                                let name = drawing.name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(drawing.id.as_str());
+                                let sheets = if drawing.sheet_count == 1 { "1 sheet".to_owned() } else { format!("{} sheets", drawing.sheet_count) };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(name).strong());
+                                    ui.weak(sheets);
+                                    if drawing.draws_itself {
+                                        ui.weak("· of this design");
+                                    }
+                                });
+                                for source in &drawing.sources {
+                                    self.link_row(ui, "  draws", &source.path, resolve_link(&entry.path, &source.path), actions);
+                                }
+                            }
+                        });
+                }
                 if !info.occurrences.is_empty() {
                     self.bom_ui(ui, &entry.path, actions);
                 }
             }
-            let (drawings, used_in): (Vec<String>, Vec<String>) =
-                self.used_in(&entry.path).into_iter().partition(|p| vault::is_drawing(std::path::Path::new(p)));
-            if !drawings.is_empty() {
-                egui::CollapsingHeader::new(RichText::new(format!("Drawings ({})", drawings.len())).font(theme::semibold(size::HEADING)))
-                    .id_salt("drawings")
+            let drawn_in = self.drawn_in(&entry.path);
+            if !drawn_in.is_empty() {
+                egui::CollapsingHeader::new(RichText::new(format!("Drawn in ({})", drawn_in.len())).font(theme::semibold(size::HEADING)))
+                    .id_salt("drawn-in")
                     .default_open(true)
                     .show(ui, |ui| {
-                        for path in &drawings {
-                            if ui.link(path).on_hover_text("A drawing of this design").clicked() {
-                                actions.push(Action::Select(path.clone()));
-                            }
+                        for (path, names) in &drawn_in {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.link(path).on_hover_text("Holds a drawing of this design").clicked() {
+                                    actions.push(Action::Select(path.clone()));
+                                }
+                                if !names.is_empty() {
+                                    ui.weak(names.join(", "));
+                                }
+                            });
                         }
                     });
             }
+            let used_in = self.used_in(&entry.path);
             if !used_in.is_empty() {
                 egui::CollapsingHeader::new(RichText::new(format!("Used in ({})", used_in.len())).font(theme::semibold(size::HEADING)))
                     .default_open(true)
@@ -3087,7 +3244,7 @@ impl App {
                     if ui.button("Save as CSV…").on_hover_text("For a spreadsheet: quantity, part number, name, description, revision, state, file").clicked() {
                         actions.push(Action::SaveBom(path.to_owned()));
                     }
-                    if ui.button("Pack and go…").on_hover_text("A zip of this assembly, every design it links to and the drawings of them, in their folders, so the links work where it is unpacked").clicked() {
+                    if ui.button("Pack and go…").on_hover_text("A zip of this assembly, every design it links to, what its drawings draw and the files holding drawings of them, in their folders, so the links work where it is unpacked").clicked() {
                         actions.push(Action::PackAndGo(path.to_owned()));
                     }
                 });
@@ -3112,16 +3269,135 @@ impl App {
         });
     }
 
-    /// Designs in the vault whose links point at `path`.
+    /// Designs in the vault whose components link to `path` (drawings are [`Self::drawn_in`]).
     fn used_in(&self, path: &str) -> Vec<String> {
         self.entries
             .iter()
+            .filter(|e| !vault::is_drawing(std::path::Path::new(&e.path)))
             .filter(|e| {
                 self.info(e)
                     .is_some_and(|i| i.links.iter().any(|l| resolve_link(&e.path, &l.path).as_deref() == Some(path)))
             })
             .map(|e| e.path.clone())
             .collect()
+    }
+
+    /// Files in the vault holding a drawing of `path`, with those drawings' names: designs whose
+    /// drawings draw it (SolidCraft 0.51), and drawing files whose sources name it.
+    fn drawn_in(&self, path: &str) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            let Some(info) = self.info(e) else { continue };
+            let draws = |l: &scformat::Link| resolve_link(&e.path, &l.path).as_deref() == Some(path);
+            let names: Vec<String> = if vault::is_drawing(std::path::Path::new(&e.path)) {
+                if !info.links.iter().any(draws) {
+                    continue;
+                }
+                info.name.iter().cloned().collect()
+            } else {
+                let names: Vec<String> =
+                    info.drawings.iter().filter(|d| d.sources.iter().any(draws)).map(|d| d.name.clone().unwrap_or_else(|| d.id.clone())).collect();
+                if names.is_empty() {
+                    continue;
+                }
+                names
+            };
+            out.push((e.path.clone(), names));
+        }
+        out
+    }
+
+    /// The *Signature* card: who the file says signed it, and what SolidCraft's check found.
+    fn signature_ui(&self, ui: &mut egui::Ui, entry: &Entry, signature: &scformat::Signature, actions: &mut Vec<Action>) {
+        let t = theme::tokens(ui);
+        let check = entry.hash.as_ref().and_then(|h| self.signature_checks.get(h)).map(|(_, r)| r);
+        egui::CollapsingHeader::new(RichText::new("Signature").font(theme::semibold(size::HEADING))).id_salt("signature").default_open(true).show(ui, |ui| {
+            let saves = if signature.records == 1 { "1 signed save".to_owned() } else { format!("{} signed saves", signature.records) };
+            match check {
+                Some(Ok(c)) => {
+                    let newest = c.newest();
+                    let who = newest.map(|r| r.who()).or_else(|| signature.signer.clone()).unwrap_or_else(|| "an unnamed key".into());
+                    let key = newest.map(|r| r.key_id.clone()).unwrap_or_default();
+                    match c.status.as_str() {
+                        "valid" if crate::verify::is_trusted(&key, &self.settings.trusted_keys) => {
+                            ui.label(RichText::new(format!("✔ Signed by {who}")).color(t.ok).strong());
+                            ui.weak(format!("A trusted key ({}); checked by SolidCraft. {saves}", crate::verify::short_key(&key)));
+                        }
+                        "valid" => {
+                            ui.label(RichText::new(format!("Signed by {who}")).strong());
+                            ui.weak(format!("Checked by SolidCraft: the signature is valid, by key {}, which is not one of your trusted keys. {saves}", crate::verify::short_key(&key)));
+                            if ui.button("Trust this key").on_hover_text(format!("Shows signatures by {key} as trusted (Settings > Signatures)")).clicked() {
+                                actions.push(Action::TrustKey(key.clone()));
+                            }
+                        }
+                        "not_covered" => {
+                            ui.label(RichText::new("Changed since it was signed").color(t.warning).strong());
+                            ui.weak(format!("The newest signature, by {who}, covers an earlier version of the file. Save it signed in SolidCraft to sign this one. {saves}"));
+                        }
+                        "unsigned" => {
+                            ui.weak("SolidCraft finds no signature in it.");
+                        }
+                        "unsupported" => {
+                            ui.label(RichText::new("Signed by a newer SolidCraft").color(t.warning).strong());
+                            ui.weak(c.reason.clone().unwrap_or_default());
+                        }
+                        _ => {
+                            ui.label(RichText::new("The signature is not valid").color(ui.visuals().error_fg_color).strong());
+                            ui.weak(c.reason.clone().unwrap_or_else(|| "SolidCraft can't trust it".into()));
+                        }
+                    }
+                    if c.truncated {
+                        ui.weak("The oldest signed saves were dropped from the file (SolidCraft keeps 64).");
+                    }
+                }
+                other => {
+                    let label = signature.label();
+                    let mut first = label[..1].to_uppercase();
+                    first.push_str(&label[1..]);
+                    ui.label(RichText::new(first).strong());
+                    let state = if signature.covers { "covering the file as it is" } else { "covering an earlier version of the file" };
+                    ui.weak(format!("{saves}, {state}."));
+                    match other {
+                        Some(Err(e)) => ui.weak(format!("Not checked: {e}.")),
+                        _ => ui.weak("Checking with SolidCraft…"),
+                    };
+                }
+            }
+            if signature.covers {
+                ui.label(
+                    RichText::new("The PDM can't sign: a change here (properties, a release's revision, a move that updates its links) would leave the signature covering only the version before, so the PDM asks first, and leaves its links' fingerprints as signed.")
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+    }
+
+    /// The designs signed as they are whose links (or drawing sources) moving `from` to `to`
+    /// rewrites: those designs, and `from` itself when it goes to another folder.
+    fn signed_changed_by_move(&self, from: &str, to: &str) -> Vec<String> {
+        let folder = |p: &str| p.rsplit_once('/').map_or(String::new(), |(f, _)| f.to_owned());
+        let mut candidates: Vec<String> = self.used_in(from);
+        candidates.extend(self.drawn_in(from).into_iter().map(|(p, _)| p));
+        let own = self.entry(from).and_then(|e| self.info(e)).is_some_and(|i| !i.links.is_empty() || i.drawing_sources().next().is_some());
+        if own && folder(from) != folder(to) {
+            candidates.push(from.to_owned());
+        }
+        candidates.sort();
+        candidates.dedup();
+        candidates.retain(|p| self.entry(p).and_then(|e| self.info(e)).is_some_and(|i| i.signed_as_is()));
+        candidates
+    }
+
+    /// The other design files `path`'s drawings draw, as vault paths (a drawing file's sources).
+    fn drawing_sources_of(&self, path: &str) -> Vec<String> {
+        let Some(info) = self.entry(path).filter(|e| e.status != Status::Missing).and_then(|e| self.info(e)) else { return Vec::new() };
+        let sources: Vec<&scformat::Link> =
+            if vault::is_drawing(std::path::Path::new(path)) { info.links.iter().collect() } else { info.drawing_sources().collect() };
+        let mut out: Vec<String> = sources.into_iter().filter_map(|l| resolve_link(path, &l.path)).collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     fn version_row(
@@ -3317,7 +3593,7 @@ impl App {
                         if ui.add_enabled(ok, theme::primary("Move", t)).clicked()
                             || (ok && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
-                            actions.push(Action::Rename { from: from.clone(), to: to.clone() });
+                            actions.push(Action::Rename { from: from.clone(), to: to.clone(), signed: vault::Signed::Refuse });
                             close = true;
                         }
                         close |= ui.add(theme::secondary("Cancel")).clicked();
@@ -3379,14 +3655,33 @@ impl App {
                         close |= ui.add(theme::secondary("Cancel")).clicked();
                     });
                 }
-                Dialog::Release { path, revision, note, unreleased } => {
+                Dialog::Release { path, revision, note, unreleased, signed, keep } => {
                     ui.heading("Release");
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("Revision");
                         ui.add(egui::TextEdit::singleline(revision).desired_width(80.0));
                     });
-                    ui.label(format!("{path} gets this revision: it is written into the design's Revision property and checked in as a new version, which is then the released revision."));
+                    // Signed as it is, and saying another revision: writing this one would leave
+                    // the signature covering only the version before.
+                    let signed_other = signed.as_ref().filter(|(_, says)| says.trim() != revision.trim());
+                    if let Some((who, says)) = signed_other {
+                        egui::Frame::new().fill(t.warning_bg).corner_radius(4.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(format!("{path} is {who} in SolidCraft.")).color(t.warning).strong());
+                            let says = if says.trim().is_empty() { "no revision".to_owned() } else { format!("revision {}", says.trim()) };
+                            ui.radio_value(keep, true, format!("Keep its signature: record the release in the vault; the file keeps saying {says}"));
+                            ui.radio_value(keep, false, "Write the revision into the file: its signature then covers only the version before");
+                            ui.label(RichText::new("The PDM can't sign. To have both, set the revision in SolidCraft, save signed, and release then.").small());
+                        });
+                    } else {
+                        ui.label(format!("{path} gets this revision: it is written into the design's Revision property and checked in as a new version, which is then the released revision."));
+                    }
+                    let choice = match signed_other {
+                        Some(_) if *keep => vault::Signed::Keep,
+                        Some(_) => vault::Signed::Unsign,
+                        None => vault::Signed::Refuse,
+                    };
                     if !unreleased.is_empty() {
                         ui.add_space(4.0);
                         egui::Frame::new().fill(t.warning_bg).corner_radius(4.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
@@ -3414,16 +3709,41 @@ impl App {
                         let ok = !revision.trim().is_empty();
                         let label = if unreleased.is_empty() { format!("Release {}", revision.trim()) } else { format!("Release {} anyway", revision.trim()) };
                         if ui.add_enabled(ok, theme::primary(label, t)).clicked() {
-                            actions.push(Action::Release { path: path.clone(), revision: revision.clone(), note: note.clone() });
+                            actions.push(Action::Release { path: path.clone(), revision: revision.clone(), note: note.clone(), signed: choice });
                             close = true;
                         }
                         close |= ui.add(theme::secondary("Cancel")).clicked();
                     });
                 }
-                Dialog::Properties { path, name, values, check_in, comment } => {
+                Dialog::MoveSigned { from, to, designs } => {
+                    ui.heading("Move a signed design's links?");
+                    ui.add_space(4.0);
+                    ui.label(format!("Moving {from} to {to} updates the links in these designs, signed in SolidCraft:"));
+                    for design in designs.iter() {
+                        ui.label(RichText::new(design.as_str()).font(egui::FontId::monospace(size::SMALL + 0.5)));
+                    }
+                    ui.label("The PDM can't sign: their signatures would then cover only the version before. Sign them again in SolidCraft after the move, or move it there.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary("Move anyway", t)).clicked() {
+                            actions.push(Action::Rename { from: from.clone(), to: to.clone(), signed: vault::Signed::Unsign });
+                            close = true;
+                        }
+                        close |= ui.add(theme::secondary("Cancel")).clicked();
+                    });
+                }
+                Dialog::Properties { path, name, values, check_in, comment, signed, unsign } => {
                     ui.heading("Design properties");
                     ui.weak(path.as_str());
                     ui.add_space(4.0);
+                    if let Some(who) = signed {
+                        egui::Frame::new().fill(t.warning_bg).corner_radius(4.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(format!("This design is {who} in SolidCraft.")).color(t.warning).strong());
+                            ui.label("The PDM can't sign: a change here leaves the signature covering only the version before. Change the properties in SolidCraft and save signed to keep it signed.");
+                            ui.checkbox(unsign, "Change it here anyway");
+                        });
+                    }
                     egui::Grid::new("properties-edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                         ui.label("Name");
                         ui.add(egui::TextEdit::singleline(name).desired_width(320.0));
@@ -3446,13 +3766,15 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("Save", t)).clicked() {
+                        let allowed = signed.is_none() || *unsign;
+                        if ui.add_enabled(allowed, theme::primary("Save", t)).clicked() {
                             actions.push(Action::SaveProperties {
                                 path: path.clone(),
                                 name: name.clone(),
                                 values: values.clone(),
                                 check_in: *check_in,
                                 comment: comment.clone(),
+                                signed: if signed.is_some() { vault::Signed::Unsign } else { vault::Signed::Refuse },
                             });
                             close = true;
                         }
@@ -3597,7 +3919,7 @@ impl App {
                     });
                     if !used_in.is_empty() {
                         ui.add_space(4.0);
-                        ui.colored_label(t.warning, format!("Used by {}: their links to it break.", used_in.join(", ")));
+                        ui.colored_label(t.warning, format!("Used or drawn by {}: their links to it break.", used_in.join(", ")));
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -3769,6 +4091,7 @@ impl eframe::App for App {
         self.poll_scan(ctx);
         self.poll_updates(ctx);
         self.poll_exports(ctx);
+        self.check_signature(ctx);
         if let Some(renderer) = self.renderer.as_mut() {
             for (hash, png) in renderer.finished() {
                 self.rendered.insert(hash, png);
@@ -3801,7 +4124,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::begin_frame(&ctx);
-        let mut actions = Vec::new();
+        let mut actions = std::mem::take(&mut self.queued);
         let t = theme::tokens(ui);
         let bar = egui::Frame::new().fill(t.app_bar).inner_margin(egui::Margin::symmetric(12, 6));
         egui::Panel::top("app-bar").frame(bar).show(ui, |ui| self.top_bar(ui, &mut actions));
@@ -3865,13 +4188,14 @@ fn properties(ui: &mut egui::Ui, entry: &Entry, info: Option<&scformat::DesignIn
                 row("Organization", m.organization.clone());
                 row("License", m.license.clone());
                 if i.kind == scformat::Kind::Drawing {
-                    row("Kind", Some("Drawing".into()));
+                    row("Kind", Some(if i.links.is_empty() { "Drawing template" } else { "Drawing" }.into()));
                     row("Sheets", Some(i.sheet_count.to_string()));
                 } else {
                     row("Units", i.units.clone());
                     row("Features", Some(i.feature_count.to_string()));
                     row("Parameters", Some(i.param_count.to_string()));
                     row("Components", (!i.components.is_empty()).then(|| i.components.len().to_string()));
+                    row("Drawings", (!i.drawings.is_empty()).then(|| i.drawings.len().to_string()));
                 }
                 row(
                     "Stored as",
@@ -4270,6 +4594,7 @@ fn comparison_ui(ui: &mut egui::Ui, c: &Comparison) {
     }
     changes(ui, "Components", &c.components);
     changes(ui, "Links", &c.links);
+    changes(ui, "Drawings", &c.drawings);
     if !c.other.is_empty() {
         ui.label(format!("Also changed: {}", c.other.join(", ")));
     }
@@ -4387,6 +4712,14 @@ fn status_style(status: Status) -> (&'static str, Color32) {
 
 /// A path as typed in a dialog: trimmed, `\` (as on Windows) read as `/`, no leading or
 /// trailing `/`.
+/// Appended to a message: the signed assemblies whose links the PDM left as they were.
+fn left_signed_note(left: &[String]) -> String {
+    if left.is_empty() {
+        return String::new();
+    }
+    format!("; links in {} left as signed: Update Links there in SolidCraft and save signed", left.join(", "))
+}
+
 fn typed_path(text: &str) -> String {
     text.trim().replace('\\', "/").trim_matches('/').to_owned()
 }
@@ -4414,7 +4747,7 @@ fn drop_target(ui: &egui::Ui, response: &egui::Response, folder: &str, actions: 
         ui.painter().rect_stroke(response.rect.expand(2.0), 4.0, stroke, egui::StrokeKind::Outside);
     }
     if let Some(design) = response.dnd_release_payload::<DraggedDesign>() {
-        actions.push(Action::MoveToFolder { path: design.0.clone(), folder: folder.to_owned() });
+        actions.push(Action::MoveToFolder { path: design.0.clone(), folder: folder.to_owned(), signed: vault::Signed::Refuse });
     }
 }
 

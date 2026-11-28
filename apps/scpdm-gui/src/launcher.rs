@@ -136,6 +136,7 @@ fn mime_types(extension: &str) -> &'static [&'static str] {
         "stl" => &["model/stl", "model/x.stl-ascii", "model/x.stl-binary", "application/sla", "application/vnd.ms-pki.stl"],
         "3mf" => &["model/3mf", "application/vnd.ms-3mfdocument", "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"],
         "step" | "stp" => &["model/step", "application/step", "model/step+xml", "model/step-xml+zip", "model/step+zip", "application/x-step"],
+        "pdf" => &["application/pdf"],
         _ => &[],
     }
 }

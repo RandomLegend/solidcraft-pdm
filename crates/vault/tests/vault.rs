@@ -657,13 +657,16 @@ fn moving_a_design_updates_the_drawings_that_draw_it_and_a_moved_drawing_keeps_i
     assert!(vault.scan().unwrap().into_iter().all(|e| e.status == Status::Current));
 }
 
+/// A `.scdwg` file is a drawing template since SolidCraft 0.51: a drawing made from it copies its
+/// properties, so releasing it writes no revision there.
 #[test]
-fn releasing_a_drawing_writes_its_revision_into_its_properties() {
+fn releasing_a_drawing_template_leaves_its_properties_as_they_are() {
     let (dir, mut vault) = vault_with_drawing();
-    assert_eq!(vault.release("drawings/box.scdwg", "").unwrap().revision, "A");
-    let doc: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join("drawings/box.scdwg")).unwrap()).unwrap();
-    assert_eq!(doc["properties"], serde_json::json!({"part_number": "DWG-1", "revision": "A"}));
-    assert!(doc.get("metadata").is_none(), "a drawing has no `metadata`: SolidCraft would refuse it");
+    let before = fs::read(dir.path().join("drawings/box.scdwg")).unwrap();
+    let release = vault.release("drawings/box.scdwg", "").unwrap();
+    assert_eq!((release.revision.as_str(), release.version), ("A", 1));
+    assert_eq!(fs::read(dir.path().join("drawings/box.scdwg")).unwrap(), before);
+    assert_eq!(vault.lifecycle("drawings/box.scdwg").unwrap().state, vault::State::Released);
 }
 
 /// A vault holding the designs SolidCraft 0.41 saved (scformat's `tests/fixtures/sc041`), checked in.
@@ -768,4 +771,164 @@ fn an_assembly_checked_out_by_someone_is_left_alone() {
     vault.edit_properties("parts/plate.sc", None, &[("description", Some("Base plate, 5 mm"))]).unwrap();
     assert!(vault.take_link_updates().is_empty());
     assert_eq!(fs::read(dir.path().join("asm/bench.sc")).unwrap(), before);
+}
+
+/// A vault holding the designs SolidCraft 0.51 saved (scformat's `tests/fixtures/sc051`), checked in.
+fn solidcraft_051_vault() -> (tempfile::TempDir, Vault) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scformat/tests/fixtures/sc051");
+    for file in ["parts/plate.sc", "parts/bracket.sc", "asm/bench.sc", "drawings/parts-dwg.sc", "drawings/bracket-dwg.sc", "templates/company.scdwg"] {
+        let to = dir.path().join(file);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join(file), to).unwrap();
+    }
+    let mut vault = Vault::init(dir.path()).unwrap();
+    for e in vault.scan().unwrap() {
+        vault.check_in(&e.path, "v1").unwrap();
+    }
+    (dir, vault)
+}
+
+/// The part properties of an assembly's component, and what its link took from the design.
+fn component_properties(dir: &Path, path: &str, component: u64) -> (serde_json::Value, serde_json::Value) {
+    let doc = scformat::read_document(&fs::read(dir.join(path)).unwrap()).unwrap();
+    let c = doc["components"].as_array().unwrap().iter().find(|c| c["id"] == component).unwrap().clone();
+    (c["metadata"].clone(), doc["links"][component.to_string()]["inherited_metadata"].clone())
+}
+
+/// SolidCraft 0.51's Update Links brings a linked component's part properties along with the
+/// design's. The PDM, bringing the fingerprint up to date after a release, does the same: else
+/// SolidCraft would see nothing to update and the assembly would keep showing revision A.
+#[test]
+fn releasing_a_part_gives_the_assemblies_its_new_revision_as_update_links_would() {
+    let (dir, mut vault) = solidcraft_051_vault();
+    assert_eq!(fingerprints(dir.path(), "asm/bench.sc"), [("../parts/plate.sc".into(), true), ("../parts/bracket.sc".into(), true)]);
+    // The assembly calls the bracket something of its own.
+    let (bracket, _) = component_properties(dir.path(), "asm/bench.sc", 6);
+    assert_eq!(bracket["description"], "Bracket");
+    let bytes = fs::read(dir.path().join("asm/bench.sc")).unwrap();
+    let own = scformat::edit_document(&bytes, |doc| {
+        let c = doc["components"].as_array_mut().unwrap().iter_mut().find(|c| c["id"] == 6).unwrap();
+        c["metadata"]["description"] = "Bracket, left".into();
+    })
+    .unwrap();
+    fs::write(dir.path().join("asm/bench.sc"), own).unwrap();
+    vault.check_in("asm/bench.sc", "Own description").unwrap();
+
+    vault.release_as("parts/plate.sc", "B", "").unwrap();
+    vault.edit_properties("parts/bracket.sc", None, &[("description", Some("Bracket, 3 mm")), ("revision", Some("B"))]).unwrap();
+    let updated: Vec<String> = vault.take_link_updates().into_iter().map(|u| u.path).collect();
+    assert_eq!(updated, ["asm/bench.sc", "asm/bench.sc"], "once for each part");
+    assert_eq!(fingerprints(dir.path(), "asm/bench.sc"), [("../parts/plate.sc".into(), true), ("../parts/bracket.sc".into(), true)]);
+
+    let (plate, took) = component_properties(dir.path(), "asm/bench.sc", 1);
+    assert_eq!(plate, serde_json::json!({"description": "Base plate", "finish": "anodised, black", "part_number": "PL-100", "revision": "B"}));
+    assert_eq!(took, plate, "the link took them as they are now");
+    let (bracket, took) = component_properties(dir.path(), "asm/bench.sc", 6);
+    assert_eq!(bracket["revision"], "B");
+    assert_eq!(bracket["description"], "Bracket, left", "set in the assembly: it stays");
+    assert_eq!(took["description"], "Bracket, 3 mm");
+}
+
+/// Drawings live in designs since SolidCraft 0.51; a drawing's source names a design file
+/// relative to the folder of the design holding it.
+#[test]
+fn moving_a_design_updates_the_drawings_in_other_designs_that_draw_it() {
+    let (dir, mut vault) = solidcraft_051_vault();
+    let report = vault.move_to_folder("parts/bracket.sc", "parts/old").unwrap();
+    let mut updated: Vec<&str> = report.updated.iter().map(|u| u.path.as_str()).collect();
+    updated.sort();
+    assert_eq!(updated, ["asm/bench.sc", "drawings/bracket-dwg.sc", "drawings/parts-dwg.sc"]);
+    assert!(report.failed.is_empty());
+    let drawn = |path: &str| -> Vec<String> {
+        scformat::read_file(dir.path().join(path)).unwrap().drawing_sources().map(|s| s.path.clone()).collect()
+    };
+    assert_eq!(drawn("drawings/parts-dwg.sc"), ["../parts/old/bracket.sc", "../parts/plate.sc"]);
+    assert_eq!(drawn("drawings/bracket-dwg.sc"), ["../parts/old/bracket.sc"]);
+    assert_eq!(vault.history("drawings/parts-dwg.sc").unwrap()[0].comment, "Link to parts/old/bracket.sc updated (moved from parts/bracket.sc)");
+
+    // A design holding drawings, moved: its sources start from its new folder.
+    vault.move_to_folder("drawings/parts-dwg.sc", "").unwrap();
+    assert_eq!(drawn("parts-dwg.sc"), ["parts/old/bracket.sc", "parts/plate.sc"]);
+    assert!(vault.scan().unwrap().into_iter().all(|e| e.status == Status::Current), "every edit is checked in");
+}
+
+/// The 0.51 vault with the assembly signed in SolidCraft (`asm/bench-signed.sc` as `asm/bench.sc`).
+fn signed_vault() -> (tempfile::TempDir, Vault) {
+    let (dir, mut vault) = solidcraft_051_vault();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scformat/tests/fixtures/sc051");
+    fs::copy(fixtures.join("asm/bench-signed.sc"), dir.path().join("asm/bench.sc")).unwrap();
+    vault.check_in("asm/bench.sc", "Signed in SolidCraft").unwrap();
+    assert!(vault.signed_as_is("asm/bench.sc"));
+    (dir, vault)
+}
+
+/// The PDM can't sign: a change to a design signed as it is would leave the signature covering
+/// only the version before, so it is refused unless asked for.
+#[test]
+fn a_signed_designs_properties_change_only_when_asked_to() {
+    let (dir, mut vault) = signed_vault();
+    let before = fs::read(dir.path().join("asm/bench.sc")).unwrap();
+    let error = vault.edit_properties("asm/bench.sc", None, &[("description", Some("Bench, 2 m"))]).unwrap_err();
+    assert!(matches!(&error, vault::Error::Signed(p) if p == &["asm/bench.sc"]), "{error}");
+    assert!(error.to_string().starts_with("asm/bench.sc is signed in SolidCraft, and the PDM can't sign"), "{error}");
+    assert_eq!(fs::read(dir.path().join("asm/bench.sc")).unwrap(), before, "untouched");
+    // Nothing to change: no harm to the signature, no refusal.
+    vault.edit_properties("asm/bench.sc", None, &[("description", Some("Bench"))]).unwrap();
+    assert!(vault.signed_as_is("asm/bench.sc"));
+
+    vault.edit_properties_with("asm/bench.sc", None, &[("description", Some("Bench, 2 m"))], vault::Signed::Unsign).unwrap();
+    let signature = scformat::read_file(dir.path().join("asm/bench.sc")).unwrap().signature.unwrap();
+    assert_eq!((signature.records, signature.covers), (1, false), "signed before, not covering this");
+    // Not covering any more: nothing left to protect.
+    vault.edit_properties("asm/bench.sc", None, &[("description", Some("Bench, 3 m"))]).unwrap();
+}
+
+#[test]
+fn releasing_a_signed_design_keeps_its_signature_or_writes_the_revision_as_asked() {
+    let (dir, mut vault) = signed_vault();
+    // It says revision A already (set in SolidCraft before signing): releasing A changes nothing.
+    let a = vault.release_as("asm/bench.sc", "A", "").unwrap();
+    assert!(vault.signed_as_is("asm/bench.sc"));
+    vault.revise("asm/bench.sc").unwrap();
+
+    let before = fs::read(dir.path().join("asm/bench.sc")).unwrap();
+    assert!(matches!(vault.release_as("asm/bench.sc", "B", ""), Err(vault::Error::Signed(_))));
+    assert_eq!(vault.lifecycle("asm/bench.sc").unwrap().releases.len(), 1, "no release recorded");
+    let b = vault.release_with("asm/bench.sc", "B", "", vault::Signed::Keep).unwrap();
+    assert_eq!((b.revision.as_str(), b.version), ("B", a.version), "the same version, released as B");
+    assert_eq!(fs::read(dir.path().join("asm/bench.sc")).unwrap(), before, "the file keeps its signature");
+
+    vault.revise("asm/bench.sc").unwrap();
+    let c = vault.release_with("asm/bench.sc", "C", "", vault::Signed::Unsign).unwrap();
+    assert_eq!(scformat::read_file(dir.path().join("asm/bench.sc")).unwrap().metadata.revision.as_deref(), Some("C"));
+    assert!(!vault.signed_as_is("asm/bench.sc"));
+    assert_eq!(c.version, b.version + 1);
+}
+
+/// Bringing link fingerprints up to date is the PDM's own idea: a signed assembly is left as it
+/// is, and named, for Update Links in SolidCraft.
+#[test]
+fn a_signed_assembly_keeps_its_links_as_signed_when_a_part_changes() {
+    let (dir, mut vault) = signed_vault();
+    let before = fs::read(dir.path().join("asm/bench.sc")).unwrap();
+    vault.release_as("parts/plate.sc", "B", "").unwrap();
+    assert!(vault.take_link_updates().is_empty());
+    assert_eq!(vault.take_left_signed(), ["asm/bench.sc"]);
+    assert!(vault.take_left_signed().is_empty(), "taken");
+    assert_eq!(fs::read(dir.path().join("asm/bench.sc")).unwrap(), before);
+    assert_eq!(fingerprints(dir.path(), "asm/bench.sc")[0], ("../parts/plate.sc".into(), false), "SolidCraft shows it changed");
+}
+
+#[test]
+fn a_move_that_would_change_a_signed_design_asks_first() {
+    let (dir, mut vault) = signed_vault();
+    let error = vault.move_to_folder("parts/plate.sc", "parts/old").unwrap_err();
+    assert!(matches!(&error, vault::Error::Signed(p) if p == &["asm/bench.sc"]), "{error}");
+    assert!(dir.path().join("parts/plate.sc").exists(), "nothing moved");
+
+    let report = vault.move_to_folder_with("parts/plate.sc", "parts/old", vault::Signed::Unsign).unwrap();
+    assert!(report.updated.iter().any(|u| u.path == "asm/bench.sc"));
+    assert_eq!(fingerprints(dir.path(), "asm/bench.sc")[0], ("../parts/old/plate.sc".into(), true));
+    assert!(!vault.signed_as_is("asm/bench.sc"));
 }

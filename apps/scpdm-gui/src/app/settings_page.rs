@@ -15,13 +15,14 @@ pub enum Section {
     ProductionFiles,
     Versions,
     Thumbnails,
+    Signatures,
     Appearance,
     Updates,
 }
 
 impl Section {
-    const ALL: [Section; 6] =
-        [Section::Opening, Section::ProductionFiles, Section::Versions, Section::Thumbnails, Section::Appearance, Section::Updates];
+    const ALL: [Section; 7] =
+        [Section::Opening, Section::ProductionFiles, Section::Versions, Section::Signatures, Section::Thumbnails, Section::Appearance, Section::Updates];
 
     fn title(self) -> &'static str {
         match self {
@@ -29,6 +30,7 @@ impl Section {
             Section::ProductionFiles => "Production files",
             Section::Versions => "Versions",
             Section::Thumbnails => "Thumbnails",
+            Section::Signatures => "Signatures",
             Section::Appearance => "Appearance",
             Section::Updates => "Updates",
         }
@@ -40,6 +42,7 @@ impl Section {
             Section::ProductionFiles => Icon::FileStep,
             Section::Versions => Icon::Checkpoint,
             Section::Thumbnails => Icon::Image,
+            Section::Signatures => Icon::Lock,
             Section::Appearance => Icon::Eye,
             Section::Updates => Icon::Download,
         }
@@ -53,14 +56,17 @@ pub struct SettingsPage {
     open_command: String,
     /// Installed programs for each production file type, looked for when the page opened.
     apps: Vec<(String, Vec<FileApp>)>,
+    /// The trusted keys being typed (applied when the field is left).
+    trusted_keys: String,
 }
 
 impl App {
     /// Opens the settings at `section`.
     pub(super) fn open_settings(&mut self, section: Section) {
         self.detected = launcher::detect();
-        let apps = crate::export::FORMATS.iter().map(|(ext, _)| ((*ext).to_owned(), launcher::apps_for(ext))).collect();
-        self.settings_page = Some(SettingsPage { section, open_command: self.settings.open_command.clone(), apps });
+        let apps = crate::export::FORMATS.iter().map(|(ext, _)| *ext).chain(["pdf"]).map(|ext| (ext.to_owned(), launcher::apps_for(ext))).collect();
+        let trusted_keys = self.settings.trusted_keys.join("\n");
+        self.settings_page = Some(SettingsPage { section, open_command: self.settings.open_command.clone(), apps, trusted_keys });
     }
 
     /// Closes the settings, keeping what was typed.
@@ -116,6 +122,7 @@ impl App {
                         Section::ProductionFiles => self.production_files(ui, &page, actions),
                         Section::Versions => self.versions(ui, actions),
                         Section::Thumbnails => self.thumbnails(ui, actions),
+                        Section::Signatures => self.signatures(ui, &mut page, actions),
                         Section::Appearance => self.appearance(ui, actions),
                         Section::Updates => self.updates(ui, actions),
                     }
@@ -175,7 +182,14 @@ impl App {
                     }
                 });
             }
-            note(ui, "SolidCraft writes them from the released version; they are kept with the release, in the vault or on the server.");
+            let mut drawings = self.settings.release_drawings;
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::FilePdf, 20.0, theme::tokens(ui).text);
+                if ui.checkbox(&mut drawings, "PDF: each drawing the design holds, every sheet").changed() {
+                    actions.push(Action::SetReleaseDrawings(drawings));
+                }
+            });
+            note(ui, "SolidCraft writes them from the released version; they are kept with the release, in the vault or on the server. A drawing of another design file is left for SolidCraft itself to export: its command line program draws only a design's drawings of itself.");
         });
         card(ui, "Open with", |ui| {
             egui::Grid::new("open-with").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
@@ -209,6 +223,30 @@ impl App {
                 }
             });
             note(ui, "Open in the details' production files starts this program with the file, a slicer for STL and 3MF, say. Installed programs that open the type are listed.");
+        });
+    }
+
+    fn signatures(&mut self, ui: &mut egui::Ui, page: &mut SettingsPage, actions: &mut Vec<Action>) {
+        card(ui, "Trusted signing keys", |ui| {
+            let field = ui.add(
+                egui::TextEdit::multiline(&mut page.trusted_keys)
+                    .hint_text("Key fingerprints, one a line, e.g. 50CF 275A 3909 494C E9A1  55F2 583B D9CA 302C 3AC4")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if field.lost_focus() {
+                let keys: Vec<String> = page
+                    .trusted_keys
+                    .split(['\n', ','])
+                    .map(crate::verify::normal_key)
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                if keys != self.settings.trusted_keys {
+                    actions.push(Action::SetTrustedKeys(keys));
+                }
+            }
+            note(ui, "Designs signed in SolidCraft are checked with SolidCraft's command line program when you select them. A valid signature by one of these keys shows a green tick; any other only says which key signed (`gpg --fingerprint` shows a key's fingerprint; spaces don't matter). The PDM never signs: only SolidCraft's Save does.");
         });
     }
 

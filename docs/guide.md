@@ -113,6 +113,13 @@ type are offered there, any other one can be picked.
 program as the [thumbnails](#thumbnails) do; an assembly is exported with the parts it links to
 as they are in the vault.
 
+A design holding [drawings](#drawings) also gets a PDF of each of them, every sheet
+(`bench-B.pdf`, or `bench-Bench-GA-B.pdf` with the drawing's name when it holds several);
+*Settings > Production files > PDF* switches that off. SolidCraft's command line program draws a
+design's drawings of itself, but not yet the views of a drawing of another design file: such a
+drawing gets no PDF (rather than one with empty views), and the PDM says so; export it from
+SolidCraft. A design that holds only drawings gets only PDFs.
+
 ## Assemblies
 
 A design with components (an assembly) has a **Bill of materials** in its details, counted as
@@ -124,21 +131,27 @@ are rows by their size, and components defined in the design itself are rows of 
 Each component's bill of materials type, set in SolidCraft's *Part Properties*, counts too: a
 *phantom* has no row and what it holds counts in its parent, a *reference* counts nowhere, a
 *purchased* component is one row with nothing inside it counted, and an *inseparable* one
-(a welded frame) is one row of which only the purchased parts inside are counted. A linked
+(a welded frame) is one row of which only the purchased parts inside are counted. A single
+placement can count as another type than its component (SolidCraft 0.51's *Bill of Materials
+Type* of an occurrence): one of three plates marked reference makes two. A linked
 design's row shows that design's own part number, description and revision (the vault's, after
 a release); the part properties in the assembly are used when the file can't be read.
 *Save as CSV…* writes it for a spreadsheet (quantity, part number, name, description, revision,
 type, state, file). **Pack and go…** writes a zip of the assembly, every design it links to
-(whatever their type: opening the assembly needs them all) and the drawings of them that draw
-nothing else, in their vault folders, so the links work wherever it is unpacked.
+(whatever their type: opening the assembly needs them all), what the drawings in them draw, and
+the designs holding only drawings of them, in their vault folders, so the links work wherever
+it is unpacked.
 
 SolidCraft 0.41 remembers the fingerprint of each design an assembly links to and shows the
 link as changed when the file is no longer the one it read. When the PDM changes a design
 without changing its shape (editing its properties, writing the revision when releasing it,
 updating its links after a move), it records the new fingerprint in the assemblies that link
 to it, and in the assemblies above them, as SolidCraft's *Update Links* would: SolidCraft keeps
-showing them as up to date. A link that already showed a change made in SolidCraft keeps
-showing it, and an assembly someone has checked out is not touched. Those assemblies get a
+showing them as up to date. As *Update Links* does since SolidCraft 0.51, the linked component
+takes the design's new properties along (part number, revision, description…), so the
+assembly's bill of materials and drawings in SolidCraft show revision B after the part's
+release; a property changed in the assembly itself stays. A link that already showed a change
+made in SolidCraft keeps showing it, and an assembly someone has checked out is not touched. Those assemblies get a
 version of their own (*Link to … brought up to date*) and stay released if they were.
 
 Releasing an assembly whose parts are not released (or changed since their release) asks first
@@ -146,13 +159,50 @@ and names them: the release would link to working files that can still change.
 
 ## Drawings
 
-SolidCraft 0.41's drawings (`.scdwg`), sheets that draw designs, are kept like designs: versions,
-check-out and check-in, releases (the revision is written into the drawing's properties), the
-same properties, deleting and restoring, on a server too. A drawing's details list the designs it
-**Draws**, and a design's details its **Drawings**. Moving or renaming a design updates the
-drawings that draw it, as it updates assemblies, and a moved drawing keeps finding its designs.
-SolidCraft's command line program does not export or draw drawings yet, so a drawing has no
-production files and no thumbnail of its own.
+Since SolidCraft 0.51 a drawing lives in the design it belongs to: a part's drawing is in the
+part's file, and a design can also hold drawings of other design files (a design with no model
+of its own that holds the drawings of several parts, say). A design's details list the
+**Drawings** it holds, with their sheets and what each draws (*of this design*, or the files
+it draws); a part's details list the designs it is **Drawn in**. Drawings are versioned,
+released and compared with their design (*Compare* names a drawing added, removed, renamed or
+changed). Moving or renaming a design updates the drawings that draw it, wherever they are, as
+it updates assemblies, and a moved design's drawings keep finding what they draw. Releasing
+can save each drawing as a PDF (see [Production files](#production-files)).
+
+A `.scdwg` file is a drawing template (SolidCraft's *Save as Template*). Templates are kept like
+designs: versions, releases, properties, deleting and restoring, on a server too. Releasing a
+template writes no revision into it: every drawing made from it would copy that revision. An
+older drawing on its own (a `.scdwg` with sources) still lists what it **Draws**.
+
+## Signed designs
+
+SolidCraft 0.51 can sign a design when it saves it (*Preferences › Security › Sign saved designs
+with GnuPG*, a key on a YubiKey too): the file then carries a signature over its content, and
+anyone can check that it is exactly what the key's holder saved. The PDM shows it: *signed* in
+the list, a *Signed* pill and a **Signature** card in the details, with who signed. Selecting a
+signed design has SolidCraft's command line program check it (`file.verify`): *Signed by …*
+when the signature is valid, *Changed since signed* when the file was changed after it was
+signed, *not valid* when it doesn't hold. A valid signature by one of your **trusted keys**
+(*Settings › Signatures*, the keys' fingerprints; *Trust this key* in the card adds one) shows a
+green tick; any other only says which key signed, as in SolidCraft.
+
+Only SolidCraft's desktop app signs, so any change the PDM makes to a signed design leaves its
+signature covering only the version before. The PDM asks first:
+
+- **Releasing** a signed design whose file says another revision offers to *keep its signature*
+  (the release is recorded in the vault, the file keeps saying the revision it was signed with)
+  or to write the revision anyway. To have both, set the revision in SolidCraft, save signed,
+  and release then: a release whose revision the file already says changes nothing.
+- **Editing properties** of a signed design waits for *Change it here anyway*.
+- **Moving** a design whose links a signed design holds (or a signed design to another folder)
+  names the signed designs and waits for *Move anyway*.
+- **Link fingerprints** are never brought up to date in a signed assembly: SolidCraft shows those
+  links as changed, and *Update Links* there, saved signed, signs the result. The PDM says which
+  assemblies it left.
+
+On a server it is the same: the server refuses such a change unless the app asked for it. On
+the command line, `release --keep-signature` or `--unsign`, `props --unsign` and `mv --unsign`
+choose; `scpdm info` shows who the file says signed it.
 
 ## Checking in automatically
 

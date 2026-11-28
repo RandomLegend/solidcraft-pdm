@@ -949,6 +949,163 @@ fn a_drawing_shows_what_it_draws_and_a_design_its_drawings() {
 
     harness.state_mut().select("enclosure/pi4-lid.solidcraft");
     settle(&mut harness);
-    harness.get_by_label("Drawings (1)");
+    harness.get_by_label("Drawn in (1)");
     harness.get_by_label("assembly/pi4-enclosure.scdwg");
+}
+
+/// Designs SolidCraft 0.51 saved, holding their drawings (scformat's `tests/fixtures/sc051`).
+#[test]
+fn a_design_shows_the_drawings_it_holds_and_a_part_where_it_is_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/scformat/tests/fixtures/sc051");
+    for file in ["parts/plate.sc", "parts/bracket.sc", "asm/bench.sc", "drawings/parts-dwg.sc", "templates/company.scdwg"] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::copy(fixtures.join(file), root.join(file)).unwrap();
+    }
+    let mut vault = Vault::init(&root).unwrap();
+    for e in vault.scan().unwrap() {
+        vault.check_in(&e.path, "v1").unwrap();
+    }
+
+    let start = root.clone();
+    let mut harness = Harness::builder().with_size([1280.0, 900.0]).with_step_dt(1.0 / 60.0).build_eframe(move |cc| App::new(cc, Some(start)));
+    settle(&mut harness);
+    harness.state_mut().select("drawings/parts-dwg.sc");
+    settle(&mut harness);
+    harness.get_by_label("Drawings (2)");
+    harness.get_by_label("Plate drawing");
+    harness.get_by_label("Bracket drawing");
+    harness.get_by_label("parts/plate.sc");
+    assert!(harness.query_by_label("Uses (2)").is_none(), "drawing a part is not using it");
+
+    harness.state_mut().select("parts/plate.sc");
+    settle(&mut harness);
+    harness.get_by_label("Drawn in (1)");
+    harness.get_by_label("drawings/parts-dwg.sc");
+    harness.get_by_label("Used in (1)");
+    harness.get_by_label("asm/bench.sc");
+
+    harness.state_mut().select("asm/bench.sc");
+    settle(&mut harness);
+    harness.get_by_label("Drawings (1)");
+    harness.get_by_label("· of this design");
+
+    harness.state_mut().select("templates/company.scdwg");
+    settle(&mut harness);
+    harness.get_by_label("Drawing template");
+}
+
+/// The bench assembly signed in SolidCraft (scformat's `tests/fixtures/sc051/asm/bench-signed.sc`)
+/// in a vault with its parts.
+fn signed_vault() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/scformat/tests/fixtures/sc051");
+    for (from, to) in [("parts/plate.sc", "parts/plate.sc"), ("parts/bracket.sc", "parts/bracket.sc"), ("asm/bench-signed.sc", "asm/bench.sc")] {
+        fs::create_dir_all(root.join(to).parent().unwrap()).unwrap();
+        fs::copy(fixtures.join(from), root.join(to)).unwrap();
+    }
+    let mut vault = Vault::init(&root).unwrap();
+    for e in vault.scan().unwrap() {
+        vault.check_in(&e.path, "v1").unwrap();
+    }
+    (dir, root)
+}
+
+#[test]
+fn a_signed_design_shows_its_signature_and_is_changed_only_when_asked_to() {
+    let (_dir, root) = signed_vault();
+    let start = root.clone();
+    let mut harness = Harness::builder().with_size([1280.0, 1600.0]).with_step_dt(1.0 / 60.0).build_eframe(move |cc| App::new(cc, Some(start)));
+    let real_cli = std::env::var_os("SCPDM_SOLIDCRAFT_CLI").map(std::path::PathBuf::from);
+    let bin = tempfile::tempdir().unwrap();
+    // Without SolidCraft's program the check says why it couldn't; nothing else depends on it.
+    harness.state_mut().use_solidcraft_cli(real_cli.clone().unwrap_or_else(|| bin.path().join("no-solidcraft-cli")));
+    settle(&mut harness);
+    harness.state_mut().select("asm/bench.sc");
+    settle(&mut harness);
+    harness.get_by_label("Signature");
+    let signed = || scformat::read_file(root.join("asm/bench.sc")).unwrap().signed_as_is();
+
+    if real_cli.is_some() {
+        // SolidCraft checked it: valid, by a key not trusted yet.
+        for _ in 0..200 {
+            if harness.query_by_label("Trust this key").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            harness.step();
+        }
+        harness.get_by_label("Signed by PDM Test Signer <signer@example.invalid>");
+        harness.get_by_label("Trust this key").click();
+        harness.run_steps(3);
+        harness.get_by_label("✔ Signed by PDM Test Signer <signer@example.invalid>");
+    } else {
+        harness.get_by_label("Signed by PDM Test Signer <signer@example.invalid>");
+    }
+
+    // It says revision A already: releasing A asks nothing and keeps it signed.
+    harness.get_by_label("Release as A…").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Keep its signature: record the release in the vault; the file keeps saying revision A").is_none());
+    harness.get_by_label("Release A anyway").click();
+    settle(&mut harness);
+    assert!(signed());
+    harness.get_by_label("Revise").click();
+    settle(&mut harness);
+
+    // B: keep the signature (the default), the release is recorded only.
+    harness.get_by_label("Release as B…").click();
+    harness.run_steps(3);
+    harness.get_by_label("Keep its signature: record the release in the vault; the file keeps saying revision A");
+    harness.get_by_label("Release B anyway").click();
+    settle(&mut harness);
+    assert!(signed(), "the file keeps its signature");
+    let lifecycle = Vault::open(&root).unwrap().lifecycle("asm/bench.sc").unwrap();
+    assert_eq!((lifecycle.state, lifecycle.releases[0].revision.as_str()), (vault::State::Released, "B"));
+
+    // Properties: saving waits for "anyway".
+    harness.get_by_label("Edit properties…").click();
+    harness.run_steps(3);
+    harness.get_by_label("This design is signed by PDM Test Signer <signer@example.invalid> in SolidCraft.");
+    let label = harness.query_all_by_label("Part number").last().unwrap().rect();
+    let field = egui::pos2(label.right() + 60.0, label.center().y);
+    harness.hover_at(field);
+    harness.step();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton { pos: field, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        harness.step();
+    }
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run_steps(2);
+    type_text(&mut harness, "ASM-2");
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert!(signed(), "Save waits for \"anyway\"");
+    harness.get_by_label("Change it here anyway").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save").click();
+    settle(&mut harness);
+    let info = scformat::read_file(root.join("asm/bench.sc")).unwrap();
+    assert_eq!(info.metadata.part_number.as_deref(), Some("ASM-2"));
+    assert!(!info.signed_as_is(), "changed as asked: the signature covers the version before");
+    harness.get_by_label("Changed since signed");
+}
+
+/// A part's move would rewrite a signed assembly's link: the PDM asks first.
+#[test]
+fn moving_a_part_of_a_signed_assembly_asks_first() {
+    let (_dir, root) = signed_vault();
+    let start = root.clone();
+    let mut harness = Harness::builder().with_size([1280.0, 900.0]).with_step_dt(1.0 / 60.0).build_eframe(move |cc| App::new(cc, Some(start)));
+    settle(&mut harness);
+    harness.state_mut().act_move("parts/plate.sc", "parts/old/plate.sc");
+    settle(&mut harness);
+    harness.get_by_label("Move a signed design's links?");
+    assert!(root.join("parts/plate.sc").exists(), "nothing moved yet");
+    harness.get_by_label("Move anyway").click();
+    settle(&mut harness);
+    assert!(root.join("parts/old/plate.sc").exists());
+    assert!(!scformat::read_file(root.join("asm/bench.sc")).unwrap().signed_as_is());
 }
