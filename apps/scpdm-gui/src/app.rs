@@ -239,7 +239,18 @@ enum Dialog {
     /// `keep`: keep its signature (record the release only) rather than write the revision.
     Release { path: String, revision: String, note: String, unreleased: Vec<(String, &'static str)>, signed: Option<(String, String)>, keep: bool },
     /// `signed`: who signed the design as it is; `unsign`: change it anyway.
-    Properties { path: String, name: String, values: [String; 7], check_in: bool, comment: String, signed: Option<String>, unsign: bool },
+    /// `expression`: the expression the part number follows (SolidCraft 0.55), which typing
+    /// another part number ends.
+    Properties {
+        path: String,
+        name: String,
+        values: [String; 7],
+        check_in: bool,
+        comment: String,
+        signed: Option<String>,
+        unsign: bool,
+        expression: Option<String>,
+    },
     /// A move would change these designs signed as they are.
     MoveSigned { from: String, to: String, designs: Vec<String> },
 }
@@ -1787,7 +1798,17 @@ impl App {
                             .map(|v| v.clone().unwrap_or_default());
                         let name = info.name.clone().unwrap_or_default();
                         let signed = info.signed_as_is().then(|| info.signature.as_ref().map(|s| s.label()).unwrap_or_default());
-                        self.dialog = Some(Dialog::Properties { path, name, values, check_in: true, comment: "Edited properties".into(), signed, unsign: false });
+                        let expression = m.part_number_expression.clone();
+                        self.dialog = Some(Dialog::Properties {
+                            path,
+                            name,
+                            values,
+                            check_in: true,
+                            comment: "Edited properties".into(),
+                            signed,
+                            unsign: false,
+                            expression,
+                        });
                     }
                     Err(e) => self.error(format!("{path}: {e}")),
                 }
@@ -3732,7 +3753,7 @@ impl App {
                         close |= ui.add(theme::secondary("Cancel")).clicked();
                     });
                 }
-                Dialog::Properties { path, name, values, check_in, comment, signed, unsign } => {
+                Dialog::Properties { path, name, values, check_in, comment, signed, unsign, expression } => {
                     ui.heading("Design properties");
                     ui.weak(path.as_str());
                     ui.add_space(4.0);
@@ -3757,6 +3778,11 @@ impl App {
                                 response.on_hover_text("Releasing a design sets this itself");
                             }
                             ui.end_row();
+                            if let Some(e) = expression.as_ref().filter(|_| *key == "part_number") {
+                                ui.label("");
+                                ui.label(RichText::new(format!("Follows {e} in SolidCraft; typing another part number ends that.")).small().color(t.warning));
+                                ui.end_row();
+                            }
                         }
                     });
                     ui.label(RichText::new("Written into the design file; SolidCraft shows them under File > Design Properties.").small().weak());
@@ -4181,6 +4207,7 @@ fn properties(ui: &mut egui::Ui, entry: &Entry, info: Option<&scformat::DesignIn
                 let m = &i.metadata;
                 row("Name", i.name.clone());
                 row("Part number", m.part_number.clone());
+                row("Part number from", m.part_number_expression.clone());
                 row("Revision", m.revision.clone());
                 row("Project", m.project.clone());
                 row("Description", m.description.clone());
@@ -4205,7 +4232,9 @@ fn properties(ui: &mut egui::Ui, entry: &Entry, info: Option<&scformat::DesignIn
                     }),
                 );
                 row("Format", Some(i.format.clone().unwrap_or_else(|| "legacy".into())));
-                for key in m.extensions.keys() {
+                let also = m.also_export();
+                row("Also saves as", (!also.is_empty()).then(|| also.iter().map(|f| f.to_uppercase()).collect::<Vec<_>>().join(", ")));
+                for key in m.tool_keys() {
                     row("Tool data", Some(key.clone()));
                 }
             }

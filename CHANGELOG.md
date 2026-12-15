@@ -3,6 +3,42 @@
 The notes of each version become its GitLab release notes: the release job takes the section
 whose heading starts with `## <version>`.
 
+## Unreleased
+
+For SolidCraft 0.65 (design format 92, drawing format 27). Designs saved by 0.52 to 0.65 read,
+edit and export as before; these follow what changed:
+
+### App and server
+
+- Link fingerprints in SolidCraft 0.54's new form (`content-v1:`, a fingerprint of what the
+  design says, leaving out caches, signatures and how the container is packed) are brought up
+  to date like the older whole-file ones, each in the form its link keeps. Before, the PDM left
+  such links alone after editing a part's properties, releasing it or moving it, and SolidCraft
+  then showed them as changed.
+- Linked subassemblies (SolidCraft 0.53: an assembly linked with its own parts kept inside the
+  linked component) count once in the bill of materials, as SolidCraft counts them: by the parts
+  the assembly keeps, each shown as the design it stands for, not again from the linked file.
+  When the PDM brings such a link up to date, the parts the assembly keeps take their new
+  properties too, as *Update Links* does.
+- Part numbers that follow an expression (SolidCraft 0.55, `part_number_expression`): the
+  details show it (*Part number from*), and the properties dialog says that typing another part
+  number ends it, which saving then does, as in SolidCraft.
+- When a component takes its part's new properties along with its fingerprint, free properties
+  (material grade, finish, supplier…) are only added, as SolidCraft 0.65's *Update Links* does:
+  one changed in the assembly, or one the part no longer has, stays.
+- *Also save as* STL, 3MF, STEP (SolidCraft 0.62's `also_export`): shown in the details (*Also
+  saves as*); moving or renaming a design takes those files along to its new name.
+- *Tool data* in the details lists only other tools' data (`com.example.tool`), no longer
+  SolidCraft's own newer properties.
+- Release PDFs carry SolidCraft's provenance line (SolidCraft 0.56: the design, a fingerprint of
+  the released version and the signer when signed), which SolidCraft's `file.verify_export`
+  checks against the design. SolidCraft 0.65's command line still draws no views of a drawing of
+  another design file: such a drawing gets no PDF, as before.
+- Tests use designs saved by SolidCraft 0.65.0 (`crates/scformat/tests/fixtures/sc065`), checked
+  against SolidCraft's own `assembly.bom`; with `SOLIDCRAFT_CLI` set, a test has SolidCraft 0.65
+  check the assemblies the PDM brought up to date: every link current, *Update Links* with
+  nothing left to do.
+
 ## 0.51.0 — 2026-11-28
 
 For SolidCraft 0.51 (design format 74, drawing format 11). Designs saved by 0.42 to 0.51 read,

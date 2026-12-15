@@ -479,6 +479,7 @@ fn info(file: &Path) -> Result {
     row("format", Some(d.format.as_deref().unwrap_or("(pre-format legacy)")));
     row("units", d.units.as_deref());
     row("part number", m.part_number.as_deref());
+    row("  follows", m.part_number_expression.as_deref());
     row("revision", m.revision.as_deref());
     row("project", m.project.as_deref());
     row("description", m.description.as_deref());
@@ -498,7 +499,9 @@ fn info(file: &Path) -> Result {
         row("model cache", Some(yes_no(d.has_model_cache)));
         row("thumbnail", Some(yes_no(d.thumbnail_png.is_some())));
     }
-    for key in m.extensions.keys() {
+    let also = m.also_export().join(", ");
+    row("also saves", (!also.is_empty()).then_some(also.as_str()));
+    for key in m.tool_keys() {
         row("tool data", Some(key));
     }
     if let Some(s) = &d.signature {

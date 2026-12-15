@@ -431,7 +431,10 @@ impl Vault {
         if let Some(dir) = dst.parent() {
             fs::create_dir_all(dir)?;
         }
+        // Its Also save as files (SolidCraft 0.62), read before the move.
+        let exports = if is_design(&src) { also_exported(&src) } else { Vec::new() };
         fs::rename(&src, &dst)?;
+        move_exports(&exports, &dst);
         self.db.execute("UPDATE documents SET path = ?2 WHERE path = ?1", params![from, to])?;
         self.db.execute("DELETE FROM stat_cache WHERE path = ?1", [from])?;
 
@@ -439,7 +442,7 @@ impl Vault {
         let mut rewritten = Vec::new();
         for (change, was_current) in plan.into_iter().zip(current) {
             let path = if change.design == from { to.to_owned() } else { change.design.clone() };
-            let before = fs::read(self.absolute(&path)).map(|b| hash(&b));
+            let before = fs::read(self.absolute(&path)).map(|b| scformat::Fingerprints::of(&b));
             match self.rewrite_links(&path, &change.paths) {
                 Ok(()) => {
                     let comment = if path == to {
@@ -467,7 +470,7 @@ impl Vault {
         // The assemblies that link to a design whose links were rewritten: its bodies are the
         // same, so they take its new fingerprint.
         for (path, before) in rewritten {
-            for update in self.refresh_fingerprints(&path, &before, "its links were updated")? {
+            for update in self.refresh_fingerprints(&path, before, "its links were updated")? {
                 report.updated.retain(|u| u.path != update.path);
                 report.updated.push(update);
             }
@@ -495,10 +498,11 @@ impl Vault {
         scformat::read_file(self.absolute(path)).is_ok_and(|i| i.signed_as_is())
     }
 
-    /// After the PDM rewrote `path` (whose bytes hashed `old`) without changing its bodies (its
-    /// properties, its revision, its link paths): every design whose link to it recorded `old` as
-    /// the file's fingerprint (SolidCraft 0.41's `file_sha256`) records the new one, as
-    /// SolidCraft's Update Links would, finding the bodies unchanged. Otherwise SolidCraft would
+    /// After the PDM rewrote `path` (whose bytes had the fingerprints `old`) without changing its
+    /// bodies (its properties, its revision, its link paths): every design whose link to it
+    /// recorded the file as it was (`file_sha256`: the whole file's SHA-256 since SolidCraft 0.41,
+    /// its content fingerprint since 0.54, [`scformat::fingerprint`]) records it as it is now, in
+    /// the same form, as SolidCraft's Update Links would, finding the bodies unchanged. Otherwise SolidCraft would
     /// show the link as changed. As Update Links does since SolidCraft 0.51 (format 63), the
     /// linked component takes the design's new properties too (a part number or revision the
     /// assembly didn't change itself), so its bill of materials and drawings show them. That
@@ -507,21 +511,20 @@ impl Vault {
     /// designs checked out by someone are left alone, and so are designs signed as they are
     /// ([`Vault::take_left_signed`]). A design without unsaved changes gets a version that keeps
     /// its state, as after a move.
-    fn refresh_fingerprints(&mut self, path: &str, old: &str, why: &str) -> Result<Vec<LinkUpdate>> {
+    fn refresh_fingerprints(&mut self, path: &str, old: scformat::Fingerprints, why: &str) -> Result<Vec<LinkUpdate>> {
         let mut updates: Vec<LinkUpdate> = Vec::new();
-        let mut queue = vec![(path.to_owned(), old.to_owned())];
+        let mut queue = vec![(path.to_owned(), old)];
         let mut done: HashSet<String> = HashSet::new();
         while let Some((target, old)) = queue.pop() {
             let Ok(bytes) = fs::read(self.absolute(&target)) else { continue };
-            let new = hash(&bytes);
+            let new = scformat::Fingerprints::of(&bytes);
             if new == old || !done.insert(target.clone()) {
                 continue;
             }
-            // Its design properties, as Update Links hands them to the components linked to it.
-            let properties = scformat::read_document(&bytes)
-                .ok()
-                .and_then(|doc| doc.get("metadata").and_then(serde_json::Value::as_object).cloned())
-                .unwrap_or_default();
+            // Its design properties, as Update Links hands them to the components linked to it,
+            // and its components' (to the parts a linked subassembly keeps of them).
+            let document = scformat::read_document(&bytes).unwrap_or_default();
+            let properties = document.get("metadata").and_then(serde_json::Value::as_object).cloned().unwrap_or_default();
             let target_abs = normalize(&self.absolute(&target));
             let mut files = Vec::new();
             find_designs(&self.root, &mut files)?;
@@ -536,7 +539,8 @@ impl Vault {
                 let stale: Vec<&scformat::Link> = info
                     .links
                     .iter()
-                    .filter(|l| l.file_sha256.as_deref() == Some(old.as_str()) && normalize(&dir.join(&l.path)) == target_abs)
+                    .filter(|l| l.file_sha256.as_deref().is_some_and(|f| old.matches(f) && new.matching(f).is_some()))
+                    .filter(|l| normalize(&dir.join(&l.path)) == target_abs)
                     .collect();
                 if stale.is_empty() {
                     continue;
@@ -551,8 +555,11 @@ impl Vault {
                 let before = fs::read(&file)?;
                 let edited = scformat::edit_document(&before, |doc| {
                     for link in &stale {
-                        link.set_file_sha256(doc, &new);
+                        if let Some(digest) = fingerprint_now(link, &new) {
+                            link.set_file_sha256(doc, digest);
+                        }
                         link.inherit_metadata(doc, &properties);
+                        link.follow_kept_properties(doc, &document);
                     }
                 })
                 .map_err(|e| Error::Corrupt(format!("{design}: {e}")))?;
@@ -569,7 +576,7 @@ impl Vault {
                 };
                 updates.retain(|u| u.path != design);
                 updates.push(LinkUpdate { path: design.clone(), version });
-                queue.push((design, hash(&before)));
+                queue.push((design, scformat::Fingerprints::of(&before)));
             }
         }
         Ok(updates)
@@ -1104,6 +1111,45 @@ fn find_files(dir: &Path, wanted: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>
         }
     }
     Ok(())
+}
+
+/// The files a design's saves also write beside it (`part.sc` → `part.stl`, `part.3mf`,
+/// `part.step`; SolidCraft 0.62's Also save as), each with its extension, that are there now. The
+/// vault doesn't track them: they are made again on every save.
+fn also_exported(design: &Path) -> Vec<(PathBuf, &'static str)> {
+    let Ok(info) = scformat::read_file(design) else { return Vec::new() };
+    let (Some(dir), Some(stem)) = (design.parent(), design.file_stem()) else { return Vec::new() };
+    info.metadata
+        .also_export()
+        .into_iter()
+        .map(|ext| {
+            let mut name = stem.to_os_string();
+            name.push(".");
+            name.push(ext);
+            (dir.join(name), ext)
+        })
+        .filter(|(file, _)| file.is_file())
+        .collect()
+}
+
+/// Moves a design's Also save as files ([`also_exported`]) along with it, to `design`'s new name.
+/// One whose new name is taken stays where it is; failing to move one never fails the move.
+fn move_exports(exports: &[(PathBuf, &'static str)], design: &Path) {
+    let (Some(dir), Some(stem)) = (design.parent(), design.file_stem()) else { return };
+    for (file, ext) in exports {
+        let mut name = stem.to_os_string();
+        name.push(".");
+        name.push(ext);
+        let to = dir.join(name);
+        if !to.exists() {
+            let _ = fs::rename(file, &to);
+        }
+    }
+}
+
+/// The fingerprint `link` takes for its file as it is now: in the form it recorded the file in.
+fn fingerprint_now<'a>(link: &scformat::Link, now: &'a scformat::Fingerprints) -> Option<&'a str> {
+    now.matching(link.file_sha256.as_deref()?)
 }
 
 /// What a move did to links (see [`Vault::rename`]).

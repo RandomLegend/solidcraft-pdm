@@ -349,6 +349,7 @@ impl Vault {
             let kept_under = scformat::properties_key(doc);
             let Some(object) = doc.as_object_mut() else { return };
             let metadata = object.entry(kept_under).or_insert_with(|| serde_json::json!({}));
+            let part_number = metadata.get(scformat::PART_NUMBER).cloned();
             if let Some(metadata) = metadata.as_object_mut() {
                 for (key, value) in properties {
                     match value.map(str::trim).filter(|v| !v.is_empty()) {
@@ -359,6 +360,13 @@ impl Vault {
                             metadata.shift_remove(*key);
                         }
                     }
+                }
+            }
+            // A part number typed as text ends the expression it followed (SolidCraft 0.55), as
+            // SolidCraft's own Design Properties do.
+            if let Some(metadata) = object.get_mut(kept_under).and_then(|m| m.as_object_mut()) {
+                if metadata.get(scformat::PART_NUMBER) != part_number.as_ref() {
+                    metadata.shift_remove(scformat::PART_NUMBER_EXPRESSION);
                 }
             }
             // A design without properties has no `metadata` at all, as SolidCraft saves it.
@@ -374,7 +382,7 @@ impl Vault {
             let perms = fs::metadata(&file).ok().map(|m| m.permissions());
             write_atomic(&file, &edited, perms.as_ref())?;
             // Only its properties changed: assemblies linking to it take its new fingerprint.
-            let updates = self.refresh_fingerprints(path, &crate::hash(&bytes), "only its properties changed")?;
+            let updates = self.refresh_fingerprints(path, scformat::Fingerprints::of(&bytes), "only its properties changed")?;
             self.link_updates.extend(updates);
         }
         Ok(())

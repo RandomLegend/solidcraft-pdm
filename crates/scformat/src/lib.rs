@@ -29,8 +29,10 @@
 //! releases: unknown fields are ignored.
 
 pub mod compare;
+pub mod fingerprint;
 pub mod signature;
 
+pub use fingerprint::Fingerprints;
 pub use signature::Signature;
 
 use std::collections::BTreeMap;
@@ -76,6 +78,18 @@ pub enum Encoding {
     Json,
 }
 
+/// The design property that holds the part number.
+pub const PART_NUMBER: &str = "part_number";
+/// A words expression the part number follows as the design's parameters change (SolidCraft
+/// 0.55, format 78, `part-number-expressions`): `part_number` then holds what it last came to, and
+/// SolidCraft works it out again on the next change. Typing a part number ends it.
+pub const PART_NUMBER_EXPRESSION: &str = "part_number_expression";
+
+/// The design property listing the formats every save also writes beside the design.
+pub const ALSO_EXPORT: &str = "also_export";
+/// The formats [`Metadata::also_export`] knows, as the file extensions SolidCraft gives them.
+pub const ALSO_EXPORT_FORMATS: [&str; 3] = ["stl", "3mf", "step"];
+
 /// The well-known design properties (File → Design Properties in SolidCraft).
 ///
 /// SolidCraft's own keys are unprefixed text. Other tools keep their data under one reverse-DNS
@@ -93,6 +107,8 @@ pub struct Metadata {
     /// A component's bill of materials type (`bom_type`, part properties only), as stored: read it
     /// with [`BomType::parse`].
     pub bom_type: Option<String>,
+    /// The expression the part number follows ([`PART_NUMBER_EXPRESSION`]), when it has one.
+    pub part_number_expression: Option<String>,
     /// Every other key, as stored (other tools' data and keys from newer SolidCraft versions).
     pub extensions: BTreeMap<String, serde_json::Value>,
 }
@@ -110,6 +126,7 @@ impl Metadata {
                 "description" => &mut m.description,
                 "license" => &mut m.license,
                 "bom_type" => &mut m.bom_type,
+                PART_NUMBER_EXPRESSION => &mut m.part_number_expression,
                 _ => {
                     m.extensions.insert(key, value);
                     continue;
@@ -122,6 +139,23 @@ impl Metadata {
 
     pub fn is_empty(&self) -> bool {
         *self == Metadata::default()
+    }
+
+    /// The formats every save of the design also writes beside it, with the same base name
+    /// (`part.sc` → `part.stl`, `part.3mf`, `part.step`): SolidCraft 0.62's Also save as, the
+    /// design property `also_export` (format 89). Lower case, each once, only those SolidCraft
+    /// writes.
+    pub fn also_export(&self) -> Vec<&'static str> {
+        let listed = self.extensions.get(ALSO_EXPORT).and_then(serde_json::Value::as_array);
+        let listed: Vec<String> = listed.into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_ascii_lowercase())).collect();
+        ALSO_EXPORT_FORMATS.into_iter().filter(|f| listed.iter().any(|l| l == f)).collect()
+    }
+
+    /// The keys of other tools' data (`com.example.tool`): the extensions that aren't SolidCraft's
+    /// own newer properties (`also_export`, `cache_level`, `step.properties`…), which hold no dot
+    /// or the `step.` prefix.
+    pub fn tool_keys(&self) -> impl Iterator<Item = &String> {
+        self.extensions.keys().filter(|k| k.contains('.') && !k.starts_with("step."))
     }
 
     /// The bill of materials type: normal when missing, or a word this crate doesn't know (as
@@ -261,7 +295,15 @@ pub struct Link {
     /// The linked design's properties as the component last took them (SolidCraft 0.51, format
     /// 63: `inherited_metadata`); `None` when the link keeps none.
     pub inherited_metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A linked subassembly (SolidCraft 0.53, format 76, `link-component-tree`): the components
+    /// this design keeps for the linked design's own, by their id there → their id here. The
+    /// linked design's parts are then components of this design inside the linked one, and they
+    /// are what SolidCraft counts; `None` when the link keeps the linked design whole.
+    pub tree: Option<BTreeMap<u64, u64>>,
 }
+
+/// The design property that mirrors a design's free properties (`step.properties`).
+const FREE_PROPERTIES: &str = "step.properties";
 
 /// The format from which a link keeps the linked design's properties it took, and Update Links
 /// brings the component's properties along with the design's (`link-inherited-metadata`).
@@ -297,6 +339,11 @@ impl Link {
     /// design; one changed in this design stays as it is. The link then records `source` as what
     /// it took (left out when the design has none, as SolidCraft saves it). A design saved in an
     /// older format is left as it is: the SolidCraft that saved it doesn't do this.
+    ///
+    /// Free properties (material grade, finish, supplier…), which a design's properties mirror
+    /// under `step.properties`, are only added (SolidCraft 0.65): a component that lacks one takes
+    /// it, under `step.properties` and in its own `properties`; one set in this design stays, and
+    /// one the design no longer has is kept.
     pub fn inherit_metadata(&self, doc: &mut serde_json::Value, source: &serde_json::Map<String, serde_json::Value>) {
         use serde_json::Value;
         let format = doc.get("format").and_then(Value::as_str).and_then(|f| f.strip_prefix("solidcraft/")).and_then(|n| n.parse::<u32>().ok());
@@ -314,7 +361,7 @@ impl Link {
         if let Some(component) = component {
             let had = component.get("metadata").is_some();
             let mut metadata = component.get("metadata").and_then(Value::as_object).cloned().unwrap_or_default();
-            let keys: std::collections::BTreeSet<&String> = source.keys().chain(taken.keys()).collect();
+            let keys: std::collections::BTreeSet<&String> = source.keys().chain(taken.keys()).filter(|k| k.as_str() != FREE_PROPERTIES).collect();
             for key in keys {
                 if metadata.get(key) == taken.get(key) {
                     match source.get(key) {
@@ -322,6 +369,25 @@ impl Link {
                         None => metadata.shift_remove(key),
                     };
                 }
+            }
+            let free: Vec<(&String, &str)> = source
+                .get(FREE_PROPERTIES)
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k, v.as_str()?)))
+                .collect();
+            if !free.is_empty() {
+                let mut mirror = metadata.get(FREE_PROPERTIES).and_then(Value::as_object).cloned().unwrap_or_default();
+                let mut own = component.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+                for (key, value) in free {
+                    mirror.entry(key.clone()).or_insert_with(|| Value::String(value.to_owned()));
+                    own.entry(key.clone()).or_insert_with(|| Value::String(value.to_owned()));
+                }
+                mirror.sort_keys();
+                own.sort_keys();
+                metadata.insert(FREE_PROPERTIES.to_owned(), Value::Object(mirror));
+                component.insert("properties".to_owned(), Value::Object(own));
             }
             if had || !metadata.is_empty() {
                 // SolidCraft keeps properties sorted by key.
@@ -336,6 +402,36 @@ impl Link {
                 let mut took = source.clone();
                 took.sort_keys();
                 link.insert("inherited_metadata".to_owned(), Value::Object(took));
+            }
+        }
+    }
+
+    /// For a linked subassembly ([`Link::tree`]): each component this design keeps for one of the
+    /// linked design's takes that component's part properties (`metadata`) and free properties
+    /// (`properties`) as the linked design (`linked`, its document) has them now, as SolidCraft
+    /// 0.65's Update Links does. Nothing else of the kept parts changes: the PDM only follows
+    /// property edits, never the linked design's structure.
+    pub fn follow_kept_properties(&self, doc: &mut serde_json::Value, linked: &serde_json::Value) {
+        use serde_json::Value;
+        let Some(tree) = self.tree.as_ref().filter(|_| self.source.is_none()) else { return };
+        let theirs = |id: u64| linked.get("components")?.as_array()?.iter().find(|c| c.get("id").and_then(Value::as_u64) == Some(id));
+        let Some(components) = doc.get_mut("components").and_then(Value::as_array_mut) else { return };
+        for (&there, &here) in tree {
+            let Some(source) = theirs(there).and_then(Value::as_object) else { continue };
+            let Some(kept) = components.iter_mut().find(|c| c.get("id").and_then(Value::as_u64) == Some(here)).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for key in ["metadata", "properties"] {
+                match source.get(key).filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+                    Some(value) => {
+                        if kept.get(key) != Some(value) {
+                            kept.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                    None => {
+                        kept.shift_remove(key);
+                    }
+                }
             }
         }
     }
@@ -361,6 +457,12 @@ fn source_id(id: &serde_json::Value) -> Option<String> {
         serde_json::Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+/// The `N` of a design's format tag, `solidcraft/N` (`solvecraft/N` before the rename); `None`
+/// for anything else.
+pub fn design_format_number(format: &str) -> Option<u32> {
+    format.strip_prefix("solidcraft/").or_else(|| format.strip_prefix("solvecraft/"))?.parse().ok()
 }
 
 /// What a SolidCraft file holds.
@@ -807,6 +909,7 @@ impl RawDrawing {
                     drawing: drawing.map(str::to_owned),
                     file_sha256: None,
                     inherited_metadata: None,
+                    tree: None,
                 })
             })
             .collect()
@@ -884,6 +987,17 @@ struct RawLink {
     file_sha256: Option<String>,
     #[serde(default)]
     inherited_metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    tree: Option<serde_json::Value>,
+}
+
+/// A link's `tree.components`: id there → id here, keys as JSON object keys; an object without a
+/// readable map is a tree that keeps no components.
+fn tree_components(tree: Option<serde_json::Value>) -> Option<BTreeMap<u64, u64>> {
+    let tree = tree?;
+    let tree = tree.as_object()?;
+    let map = tree.get("components").and_then(serde_json::Value::as_object);
+    Some(map.into_iter().flatten().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_u64()?))).collect())
 }
 
 impl RawDocument {
@@ -902,6 +1016,7 @@ impl RawDocument {
                         Some(serde_json::Value::Object(m)) => Some(m),
                         _ => None,
                     },
+                    tree: tree_components(link.tree),
                 })
             })
             .collect();

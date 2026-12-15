@@ -125,8 +125,14 @@ impl<'a, D: Fn(&str) -> Option<&'a DesignInfo>, R: Fn(&str, &str) -> Option<Stri
     }
 
     /// What component `c` of `file` holds: components placed in it there, and a linked design's.
+    /// A linked subassembly (a link that keeps a `tree`, SolidCraft 0.53) holds its parts here, as
+    /// components inside it: SolidCraft counts those and not the linked file, which may have
+    /// changed since Update Links last read it.
     fn inside(&mut self, file: &str, info: &'a DesignInfo, c: &Component, times: u32, walk: Walk) {
         self.walk(file, info, c.id, times, walk);
+        if info.links.iter().any(|l| l.component == c.id && l.tree.is_some()) {
+            return;
+        }
         if let Some((path, Some(linked))) = self.linked(file, info, c.id) {
             if self.files.len() < MAX_DEPTH && !self.files.contains(&path) {
                 self.files.push(path.clone());
@@ -148,8 +154,34 @@ impl<'a, D: Fn(&str) -> Option<&'a DesignInfo>, R: Fn(&str, &str) -> Option<Stri
         }
     }
 
+    /// The component of a linked design that component `id` of `file` was kept for (a part of a
+    /// linked subassembly, [`scformat::Link::tree`]): that design's vault path, the design and the
+    /// component's id there. `None` for a component of `file`'s own, or when that design is
+    /// missing.
+    fn origin(&self, file: &str, info: &DesignInfo, id: u64) -> Option<(String, &'a DesignInfo, u64)> {
+        info.links.iter().find_map(|l| {
+            let (there, _) = l.tree.as_ref()?.iter().find(|(_, here)| **here == id)?;
+            let path = (self.resolve)(file, &l.path)?;
+            let design = (self.design_of)(&path)?;
+            Some((path, design, *there))
+        })
+    }
+
     /// Adds `times` placements of `c` counted as `bom_type` (a row's type is its first placement's).
-    fn add(&mut self, file: &str, info: &'a DesignInfo, c: &Component, bom_type: BomType, times: u32) {
+    /// A part kept for a linked subassembly's is the row of the part it stands for (the design it
+    /// links to, its standard part, or its component in that design), as when the subassembly's
+    /// file was counted.
+    fn add(&mut self, file: &str, info: &'a DesignInfo, c: &'a Component, bom_type: BomType, times: u32) {
+        let (mut file, mut info, mut c) = (file.to_owned(), info, c);
+        for _ in 0..MAX_DEPTH {
+            if info.links.iter().any(|l| l.component == c.id) || info.standard_parts.contains_key(&c.id) {
+                break;
+            }
+            let Some((path, design, there)) = self.origin(&file, info, c.id) else { break };
+            let Some(kept_for) = design.components.iter().find(|x| x.id == there) else { break };
+            (file, info, c) = (path, design, kept_for);
+        }
+        let file = file.as_str();
         let holds = |d: &DesignInfo, id: u64| d.occurrences.iter().any(|o| o.parent == id && o.component != id);
         let own = &c.metadata;
         let text = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or_default().to_owned();
@@ -335,6 +367,43 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_subassembly_counts_the_parts_it_keeps_once_as_solidcraft_065_counts_them() {
+        // unit: a plate and a pin placed twice, each linked. machine: the unit placed twice as a
+        // linked subassembly (SolidCraft 0.53's `tree`: its plate and pin kept as components 2
+        // and 3 inside it), and a plate of its own. The unit's file has since gained a part
+        // Update Links hasn't brought in: SolidCraft counts what the machine keeps.
+        let unit = json!({
+            "format": "solidcraft/92", "name": "Unit", "metadata": {"part_number": "UNIT-1"},
+            "components": [{"id": 1, "name": "plate"}, {"id": 2, "name": "pin"}, {"id": 9, "name": "new"}],
+            "occurrences": [{"id": 3, "component": 1}, {"id": 4, "component": 2}, {"id": 5, "component": 2}, {"id": 10, "component": 9}],
+            "links": {"1": {"path": "plate", "feature": 1}, "2": {"path": "pin", "feature": 2}},
+        });
+        let machine = json!({
+            "format": "solidcraft/92", "name": "Machine",
+            "components": [
+                {"id": 1, "name": "unit"},
+                {"id": 2, "name": "plate", "parent": 1, "metadata": {"part_number": "PL-1"}},
+                {"id": 3, "name": "pin", "parent": 1},
+                {"id": 8, "name": "plate"},
+            ],
+            "occurrences": [
+                {"id": 4, "component": 1}, {"id": 5, "component": 1},
+                {"id": 6, "component": 2, "parent": 1}, {"id": 7, "component": 3, "parent": 1}, {"id": 11, "component": 3, "parent": 1},
+                {"id": 9, "component": 8},
+            ],
+            "links": {
+                "1": {"path": "unit", "feature": 1, "tree": {"components": {"1": 2, "2": 3}, "occurrences": {"3": 6, "4": 7, "5": 11}}},
+                "8": {"path": "plate", "feature": 2},
+            },
+        });
+        let designs = [("machine", machine), ("unit", unit), ("plate", part("Plate")), ("pin", part("Pin"))];
+        let mut rows = bom("machine", &designs);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        // The kept plate is plate.sc's row: the unit's two plates and the machine's own are 3.
+        assert_eq!(rows, [("Pin".into(), 4, false, false), ("Plate".into(), 3, false, false), ("Unit".into(), 2, true, false)]);
+    }
+
+    #[test]
     fn counts_every_placement_through_linked_sub_assemblies() {
         // A box: a lid, two hinges (each with two screws and a pin), four screws of its own. The
         // screws are one linked component placed four times, as Insert Design's reuse leaves them.
@@ -476,6 +545,33 @@ mod tests {
         let kit = design(doc);
         let got: Vec<(String, u32, BomType)> = lines("k", |_| Some(&kit), |_, l| Some(l.to_owned())).into_iter().map(|l| (l.name, l.quantity, l.bom_type)).collect();
         assert_eq!(got, [("Pin".to_owned(), 2, BomType::Purchased)], "the reference placement isn't counted; a damaged type counts as the component's");
+    }
+
+    /// `asm/line.sc` (SolidCraft 0.65.0, `fixtures/sc065`): `unit.sc` placed twice as a linked
+    /// subassembly (its plate and bracket kept inside it, the bracket placed twice) and a plate of
+    /// its own. SolidCraft's `assembly.bom` counts BR-200 four times and PL-100 three times; the
+    /// unit has no body of its own, but the PDM lists linked assemblies too.
+    #[test]
+    fn a_linked_subassembly_counts_as_solidcraft_065_counts_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/scformat/tests/fixtures/sc065");
+        let files = ["parts/plate.sc", "parts/bracket.sc", "asm/unit.sc", "asm/line.sc"];
+        let designs: HashMap<String, DesignInfo> = files.into_iter().map(|p| (p.to_owned(), scformat::read_file(root.join(p)).unwrap())).collect();
+        let resolve = |from: &str, link: &str| {
+            let mut parts: Vec<&str> = from.split('/').collect();
+            parts.pop();
+            for part in link.split('/') {
+                match part {
+                    ".." => drop(parts.pop()),
+                    "." => {}
+                    p => parts.push(p),
+                }
+            }
+            Some(parts.join("/"))
+        };
+        let got: Vec<(String, String, u32)> =
+            lines("asm/line.sc", |p| designs.get(p), resolve).into_iter().map(|l| (l.path, l.part_number, l.quantity)).collect();
+        let want = [("parts/bracket.sc", "BR-200", 4), ("parts/plate.sc", "PL-100", 3), ("asm/unit.sc", "UNIT-1", 2)];
+        assert_eq!(got, want.map(|(p, pn, q)| (p.to_owned(), pn.to_owned(), q)));
     }
 
     #[test]

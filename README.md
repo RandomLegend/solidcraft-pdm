@@ -36,8 +36,8 @@ optional [team server](#team-server).
 - **Signed designs.** Designs signed in SolidCraft show who signed them, checked by SolidCraft,
   with your trusted keys; the PDM asks before a change would leave a signature behind.
 - **Assemblies.** A bill of materials counted as SolidCraft counts it (every placement, through
-  sub-assemblies, with phantom, reference, purchased and inseparable parts and standard parts;
-  also as CSV), *Pack and go* into a zip that keeps the links, and a warning before releasing an
+  sub-assemblies and linked subassemblies, with phantom, reference, purchased and inseparable
+  parts and standard parts; also as CSV), *Pack and go* into a zip that keeps the links, and a warning before releasing an
   assembly with unreleased parts.
 - **Drawings.** The drawings a design holds (SolidCraft 0.51) are listed with what they draw,
   versioned and released with it, saved as PDF, and keep finding what they draw when designs

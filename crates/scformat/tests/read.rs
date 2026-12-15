@@ -620,3 +620,23 @@ fn a_damaged_signature_entry_reads_as_unreadable_not_a_failed_read() {
         assert!(signature.covers && signature.unreadable.is_some(), "{log:?}");
     }
 }
+
+/// Designs SolidCraft 0.65.0 saved (`fixtures/sc065`): every link keeps the linked design's content
+/// fingerprint (`content-v1:`, format 77), and the PDM works it out the same.
+#[test]
+fn solidcraft_065_content_fingerprints_match_solidcraft() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sc065");
+    let mut checked = 0;
+    // The fixture links a plain JSON part (pin.sc), whose fingerprint ignores layout and key order.
+    for design in ["asm/unit.sc", "asm/line.sc", "asm/fixture.sc"] {
+        let file = dir.join(design);
+        for link in scformat::read_file(&file).unwrap().links {
+            let target = std::fs::read(file.parent().unwrap().join(&link.path)).unwrap();
+            let recorded = link.file_sha256.unwrap();
+            assert!(recorded.starts_with(scformat::fingerprint::CONTENT_PREFIX), "{recorded}");
+            assert_eq!(scformat::Fingerprints::of(&target).content.as_deref(), Some(recorded.as_str()), "{design} → {}", link.path);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 6);
+}

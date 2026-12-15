@@ -685,7 +685,8 @@ fn solidcraft_041_vault() -> (tempfile::TempDir, Vault) {
     (dir, vault)
 }
 
-/// Each link's fingerprint, and whether it is the linked file's own (SolidCraft: not changed).
+/// Each link's fingerprint, and whether it is the linked file's own (SolidCraft: not changed), in
+/// the form the link keeps it (whole file, or `content-v1:` since SolidCraft 0.54).
 fn fingerprints(dir: &Path, path: &str) -> Vec<(String, bool)> {
     let file = dir.join(path);
     let info = scformat::read_file(&file).unwrap();
@@ -693,7 +694,7 @@ fn fingerprints(dir: &Path, path: &str) -> Vec<(String, bool)> {
         .into_iter()
         .map(|l| {
             let target = fs::read(file.parent().unwrap().join(&l.path)).unwrap();
-            let current = l.file_sha256.as_deref() == Some(vault::hash(&target).as_str());
+            let current = l.file_sha256.as_deref().is_some_and(|f| scformat::Fingerprints::of(&target).matches(f));
             (l.path, current)
         })
         .collect()
@@ -931,4 +932,117 @@ fn a_move_that_would_change_a_signed_design_asks_first() {
     assert!(report.updated.iter().any(|u| u.path == "asm/bench.sc"));
     assert_eq!(fingerprints(dir.path(), "asm/bench.sc")[0], ("../parts/old/plate.sc".into(), true));
     assert!(!vault.signed_as_is("asm/bench.sc"));
+}
+
+/// A vault holding the designs SolidCraft 0.65 saved (scformat's `tests/fixtures/sc065`), checked in.
+fn solidcraft_065_vault() -> (tempfile::TempDir, Vault) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scformat/tests/fixtures/sc065");
+    for file in ["parts/plate.sc", "parts/bracket.sc", "parts/pin.sc", "asm/unit.sc", "asm/line.sc", "asm/fixture.sc"] {
+        let to = dir.path().join(file);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join(file), to).unwrap();
+    }
+    let mut vault = Vault::init(dir.path()).unwrap();
+    for e in vault.scan().unwrap() {
+        vault.check_in(&e.path, "v1").unwrap();
+    }
+    (dir, vault)
+}
+
+/// SolidCraft 0.54 and later keep a link's fingerprint as `content-v1:`; the PDM brings those up to
+/// date as it does whole-file ones, in their form, through a linked subassembly too.
+#[test]
+fn content_fingerprints_are_brought_up_to_date_through_linked_subassemblies() {
+    let (dir, mut vault) = solidcraft_065_vault();
+    let fresh = |path: &str| fingerprints(dir.path(), path).into_iter().all(|(_, current)| current);
+    assert!(fresh("asm/unit.sc") && fresh("asm/line.sc") && fresh("asm/fixture.sc"), "SolidCraft saved them up to date");
+    vault.edit_properties("parts/bracket.sc", None, &[("description", Some("Bracket, galvanised"))]).unwrap();
+    let mut updated: Vec<String> = vault.take_link_updates().into_iter().map(|u| u.path).collect();
+    updated.sort();
+    assert_eq!(updated, ["asm/fixture.sc", "asm/line.sc", "asm/unit.sc"]);
+    assert!(fresh("asm/unit.sc") && fresh("asm/line.sc") && fresh("asm/fixture.sc"));
+    for path in ["asm/unit.sc", "asm/line.sc", "asm/fixture.sc"] {
+        let info = scformat::read_file(dir.path().join(path)).unwrap();
+        assert!(info.links.iter().all(|l| l.file_sha256.as_deref().is_some_and(|f| f.starts_with("content-v1:"))), "{path} keeps the form");
+    }
+    // The unit's bracket took the new description, as Update Links would.
+    let unit = scformat::read_file(dir.path().join("asm/unit.sc")).unwrap();
+    let bracket = unit.components.iter().find(|c| c.name == "bracket").unwrap();
+    assert_eq!(bracket.metadata.description.as_deref(), Some("Bracket, galvanised"));
+}
+
+/// A part number typed in the PDM ends the expression it followed (SolidCraft 0.55), as typing one
+/// in SolidCraft does; other edits keep it.
+#[test]
+fn typing_a_part_number_ends_its_expression() {
+    let (dir, mut vault) = solidcraft_065_vault();
+    let read = || scformat::read_file(dir.path().join("parts/bracket.sc")).unwrap().metadata;
+    assert_eq!(read().part_number_expression.as_deref(), Some("'BR-' + number(k, 0)"));
+    vault.edit_properties("parts/bracket.sc", None, &[("part_number", Some("BR-200")), ("description", Some("Bracket, galvanised"))]).unwrap();
+    assert!(read().part_number_expression.is_some(), "the same part number changes nothing");
+    vault.edit_properties("parts/bracket.sc", None, &[("part_number", Some("BR-300"))]).unwrap();
+    let m = read();
+    assert_eq!((m.part_number.as_deref(), m.part_number_expression), (Some("BR-300"), None));
+}
+
+/// Moving a design takes the files its saves also write (SolidCraft 0.62's Also save as) along.
+#[test]
+fn moving_a_design_takes_its_also_save_as_files_along() {
+    let (dir, mut vault) = solidcraft_065_vault();
+    // plate.sc saves an STL beside it; a 3MF of the same name isn't one of its exports.
+    fs::write(dir.path().join("parts/plate.stl"), b"solid plate").unwrap();
+    fs::write(dir.path().join("parts/plate.3mf"), b"not ours").unwrap();
+    vault.rename("parts/plate.sc", "parts/base.sc").unwrap();
+    assert_eq!(fs::read(dir.path().join("parts/base.stl")).unwrap(), b"solid plate");
+    assert!(!dir.path().join("parts/plate.stl").exists());
+    assert!(dir.path().join("parts/plate.3mf").exists() && !dir.path().join("parts/base.3mf").exists());
+    // Into a folder where the name is taken: that one stays.
+    fs::create_dir_all(dir.path().join("old")).unwrap();
+    fs::write(dir.path().join("old/base.stl"), b"someone else's").unwrap();
+    vault.move_to_folder("parts/base.sc", "old").unwrap();
+    assert_eq!(fs::read(dir.path().join("old/base.stl")).unwrap(), b"someone else's");
+    assert_eq!(fs::read(dir.path().join("parts/base.stl")).unwrap(), b"solid plate");
+}
+
+/// What the PDM writes into assemblies after editing their parts is what SolidCraft's own Update
+/// Links would write: SolidCraft 0.65 finds every link current and Update Links changes nothing,
+/// through a linked subassembly and a plain JSON part. Runs only when `SOLIDCRAFT_CLI` names
+/// SolidCraft's command line program (0.65 or later).
+#[test]
+fn solidcraft_065_finds_the_links_the_pdm_brought_up_to_date_current() {
+    let Ok(cli) = std::env::var("SOLIDCRAFT_CLI") else {
+        eprintln!("SOLIDCRAFT_CLI not set: skipped");
+        return;
+    };
+    let (dir, mut vault) = solidcraft_065_vault();
+    vault.edit_properties("parts/bracket.sc", None, &[("description", Some("Bracket, galvanised"))]).unwrap();
+    vault.edit_properties("parts/pin.sc", None, &[("revision", Some("C"))]).unwrap();
+    vault.rename("parts/pin.sc", "parts/pins/pin.sc").unwrap();
+    for design in ["asm/unit.sc", "asm/line.sc", "asm/fixture.sc"] {
+        let file = dir.path().join(design);
+        let script = dir.path().join("links.json");
+        let results = dir.path().join("results.json");
+        let commands = serde_json::json!({"commands": [
+            {"command": "component.links", "params": {}},
+            {"command": "component.update_links", "params": {}},
+        ]});
+        fs::write(&script, commands.to_string()).unwrap();
+        let out = std::process::Command::new(&cli)
+            .arg("run")
+            .arg(&script)
+            .arg("--in")
+            .arg(&file)
+            .arg("--results")
+            .arg("--json-out")
+            .arg(&results)
+            .arg("--quiet")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{design}: {}", String::from_utf8_lossy(&out.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(&results).unwrap()).unwrap();
+        let changed: Vec<&serde_json::Value> = report[0]["links"].as_array().unwrap().iter().filter(|l| l["changed"] != false).collect();
+        assert!(changed.is_empty(), "{design}: SolidCraft shows {changed:?} as changed");
+        assert_eq!(report[1]["updated"], serde_json::json!([]), "{design}: Update Links still had work: {}", report[1]);
+    }
 }
