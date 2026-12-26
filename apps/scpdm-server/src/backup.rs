@@ -252,6 +252,7 @@ impl Server {
             )?;
             Ok(db.last_insert_rowid())
         })?;
+        self.backup_wake.notify_one();
         let run = Run { id, started_at, finished_at, ok, trigger: trigger.into(), name, files: count.files, bytes: count.bytes, copied: count.copied, message };
         match &result {
             Ok(_) => println!("backup {}: {} files, {} bytes ({} written)", run.name.as_deref().unwrap_or("?"), run.files, run.bytes, run.copied),
@@ -481,6 +482,9 @@ fn prune(target: &Path, settings: &Settings) {
     }
 }
 
+/// How long the schedule waits before trying again when another backup is already running.
+const BUSY_RETRY: Duration = Duration::from_secs(5);
+
 /// Runs the schedule until the server stops: a backup whenever one is due.
 pub(crate) async fn schedule(server: Arc<Server>) {
     loop {
@@ -496,6 +500,51 @@ pub(crate) async fn schedule(server: Arc<Server>) {
             continue;
         }
         let s = server.clone();
-        let _ = tokio::task::spawn_blocking(move || s.back_up("schedule")).await;
+        let ran = tokio::task::spawn_blocking(move || s.back_up("schedule")).await;
+        if !matches!(ran, Ok(Ok(_))) {
+            // Another backup is running (or recording the run failed): wait instead of spinning.
+            let _ = tokio::time::timeout(BUSY_RETRY, server.backup_wake.notified()).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn schedule_waits_when_another_backup_is_running() {
+        let (data, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = Server::open_with_backups(data.path(), "Test", Some(target.path().to_path_buf())).unwrap();
+        // Record an old run so the next scheduled backup is immediately due.
+        server
+            .accounts
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO backup_runs (started_at, finished_at, ok, trigger, name, files, bytes, copied, message)
+                     VALUES (1, 2, 1, 'test', 'old', 0, 0, 0, '')",
+                    [],
+                )
+            })
+            .unwrap();
+        assert!(server.next_backup().unwrap().is_some_and(|at| at <= now()));
+
+        // Simulate a manual backup in progress; the scheduler should block on `backup_wake`
+        // rather than spinning.
+        server.backup_busy.store(true, Ordering::SeqCst);
+        let task = tokio::spawn(schedule(server.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(server.backup_counts().unwrap().0, 1);
+
+        // Once the in-progress backup finishes and wakes the scheduler, it runs.
+        server.backup_busy.store(false, Ordering::SeqCst);
+        server.backup_wake.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.backup_counts().unwrap().0 < 2 {
+            assert!(tokio::time::Instant::now() < deadline, "scheduled backup did not run after wake");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+        assert_eq!(server.backup_runs(1).unwrap()[0].trigger, "schedule");
     }
 }
