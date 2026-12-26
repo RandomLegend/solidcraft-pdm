@@ -332,6 +332,7 @@ impl Vault {
     /// [`Vault::edit_properties`]; `signed`: [`Signed::Unsign`] changes a design signed as it is
     /// anyway. An edit that changes nothing never minds a signature.
     pub fn edit_properties_with(&mut self, path: &str, name: Option<&str>, properties: &[(&str, Option<&str>)], signed: Signed) -> Result<()> {
+        crate::check_path(path)?;
         for (key, value) in properties {
             if value.is_some_and(|v| v.len() > MAX_PROPERTY_BYTES) {
                 return Err(Error::TooLong((*key).to_owned()));

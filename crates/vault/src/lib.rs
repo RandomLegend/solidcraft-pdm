@@ -320,6 +320,7 @@ impl Vault {
 
     /// Records the file's current content as its next version (tracking it if it is new).
     pub fn check_in(&mut self, path: &str, comment: &str) -> Result<Version> {
+        check_path(path)?;
         let bytes = self.read_working(path)?;
         let hash = hash(&bytes);
         if let Some(doc) = self.document_id(path)? {

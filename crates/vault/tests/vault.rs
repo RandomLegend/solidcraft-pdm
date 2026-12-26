@@ -202,6 +202,8 @@ fn paths_cannot_leave_the_vault_or_hide() {
     let (_dir, mut vault) = setup();
     for bad in ["../outside.solidcraft", "a/../../x.solidcraft", ".pdm/x.solidcraft", "/abs.solidcraft", "a//b.solidcraft", ""] {
         assert!(matches!(vault.rename(CASE, bad), Err(Error::InvalidPath(_))), "{bad}");
+        assert!(matches!(vault.check_in(bad, ""), Err(Error::InvalidPath(_))), "{bad}");
+        assert!(matches!(vault.edit_properties(bad, Some("x"), &[]), Err(Error::InvalidPath(_))), "{bad}");
     }
     for bad in ["..", ".hidden", "a/./b"] {
         assert!(matches!(vault.create_folder(bad), Err(Error::InvalidPath(_))), "{bad}");
