@@ -402,6 +402,10 @@ fn apply(vault: &mut Vault, user: &User, action: Action) -> Reply<Done> {
             Ok(Done::default())
         }
         Action::Properties { path, name, properties, comment, signed } => {
+            let path = Vault::relative_path(&path)?;
+            if !vault.document_ids()?.contains_key(&path) {
+                return Err(fail(StatusCode::NOT_FOUND, ErrorCode::NotFound, format!("{path} is not tracked")));
+            }
             not_checked_out(vault, &path)?;
             let values: Vec<(&str, Option<&str>)> = properties.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
             vault.take_link_updates();

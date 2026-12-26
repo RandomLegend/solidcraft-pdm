@@ -469,3 +469,54 @@ fn the_server_changes_a_signed_design_only_when_asked_to() {
     let done = t.anna.move_file_with("parts/bracket.sc", "parts/old/bracket.sc", protocol::Signed::Refuse).unwrap();
     assert_eq!(done.updated, ["asm/bench.sc"]);
 }
+
+#[test]
+fn properties_edit_validates_path_and_requires_tracked_design() {
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::open(data.path(), "Test").unwrap();
+    server.add_vault("workshop").unwrap();
+    server.add_vault("private").unwrap();
+    server.accounts.add_user("anna", "anna-password", false).unwrap();
+    server.accounts.grant("anna", "workshop", protocol::Access::Write).unwrap();
+
+    let mut priv_vault = vault::Vault::open(data.path().join("vaults/private")).unwrap();
+    let original = design("PRIV-1", 1);
+    priv_vault.check_in_bytes("secret.solidcraft", original.as_bytes(), "v1").unwrap();
+
+    let url = scpdm_server::spawn_for_tests(server);
+    let anna = login(&url, "anna", "anna-password");
+
+    for bad in ["../private/secret.solidcraft", ".pdm/secret.solidcraft"] {
+        let err = anna
+            .act(
+                "workshop",
+                &Action::Properties {
+                    path: bad.into(),
+                    name: Some("changed".into()),
+                    properties: Vec::new(),
+                    comment: String::new(),
+                    signed: Default::default(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::Invalid), "{bad}: {err}");
+    }
+
+    // Untracked path inside the vault is rejected too.
+    let err = anna
+        .act(
+            "workshop",
+            &Action::Properties {
+                path: "missing.solidcraft".into(),
+                name: Some("changed".into()),
+                properties: Vec::new(),
+                comment: String::new(),
+                signed: Default::default(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NotFound), "{err}");
+
+    // The file in the other vault is untouched.
+    assert_eq!(fs::read_to_string(data.path().join("vaults/private/secret.solidcraft")).unwrap(), original);
+}
