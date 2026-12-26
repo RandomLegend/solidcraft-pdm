@@ -407,6 +407,7 @@ impl Vault {
 
     /// [`Vault::rename`], doing `signed` to the signed designs whose links it updates.
     pub fn rename_with(&mut self, from: &str, to: &str, signed: Signed) -> Result<MoveReport> {
+        check_path(from)?;
         check_path(to)?;
         let (src, dst) = (self.absolute(from), self.absolute(to));
         if !src.is_file() {

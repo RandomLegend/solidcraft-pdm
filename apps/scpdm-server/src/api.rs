@@ -371,10 +371,28 @@ fn apply(vault: &mut Vault, user: &User, action: Action) -> Reply<Done> {
             Ok(Done { version: Some(version_info(version)), ..Done::default() })
         }
         Action::Move { from, to, signed } => {
+            let from = Vault::relative_path(&from)?;
+            let to = Vault::relative_path(&to)?;
+            let tracked = vault.document_ids()?.contains_key(&from);
+            if tracked {
+                if !vault::is_design(std::path::Path::new(&to)) {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        ErrorCode::Invalid,
+                        format!("{to} is not a SolidCraft design or drawing template (.sc, .solidcraft, .scdwg)"),
+                    ));
+                }
+            } else if vault::is_image(std::path::Path::new(&from)) {
+                if !vault::is_image(std::path::Path::new(&to)) {
+                    return Err(fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, format!("{to} is not a PNG, JPEG or WebP image")));
+                }
+            } else {
+                return Err(fail(StatusCode::NOT_FOUND, ErrorCode::NotFound, format!("no design or image {from}")));
+            }
             not_checked_out_by_others(vault, &from, user, "")?;
             // Designs whose links the move rewrites must be checked in (by anyone, also the
             // caller): otherwise their checked-out copies would be stale.
-            if vault::is_design(std::path::Path::new(&from)) {
+            if tracked && vault::is_design(std::path::Path::new(&from)) {
                 for design in vault.move_affects(&from, &to)? {
                     not_checked_out(vault, &design)?;
                 }
