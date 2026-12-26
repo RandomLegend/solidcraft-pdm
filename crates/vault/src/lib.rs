@@ -19,7 +19,7 @@ mod shared;
 mod store;
 mod trash;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
@@ -34,7 +34,7 @@ pub use trash::Deleted;
 use store::{Store, write_atomic};
 
 pub const PDM_DIR: &str = ".pdm";
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -129,6 +129,16 @@ pub struct Version {
     pub name: Option<String>,
     pub part_number: Option<String>,
     pub revision: Option<String>,
+    pub description: Option<String>,
+    pub project: Option<String>,
+    /// The design's own `author` property (distinct from `author`, who checked this version in).
+    pub design_author: Option<String>,
+    pub organization: Option<String>,
+    pub license: Option<String>,
+    /// Distinct material names assigned to bodies in the design, sorted.
+    pub materials: Vec<String>,
+    /// Free design properties (`step.properties`: material grade, finish, supplier…).
+    pub properties: BTreeMap<String, String>,
     pub format: Option<String>,
     /// Object hash of the design's saved thumbnail.
     pub thumbnail: Option<String>,
@@ -759,6 +769,14 @@ impl Vault {
             None => None,
         };
         let metadata = info.as_ref().map(|i| &i.metadata);
+        let materials = info.as_ref().map(|i| i.materials.clone()).unwrap_or_default();
+        let properties: BTreeMap<String, String> = metadata
+            .into_iter()
+            .flat_map(|m| m.free_properties())
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let materials_json = (!materials.is_empty()).then(|| serde_json::to_string(&materials).ok()).flatten();
+        let properties_json = (!properties.is_empty()).then(|| serde_json::to_string(&properties).ok()).flatten();
         let version = Version {
             number: 0,
             hash: hash.to_owned(),
@@ -770,6 +788,13 @@ impl Vault {
             name: info.as_ref().and_then(|i| i.name.clone()),
             part_number: metadata.and_then(|m| m.part_number.clone()),
             revision: metadata.and_then(|m| m.revision.clone()),
+            description: metadata.and_then(|m| m.description.clone()),
+            project: metadata.and_then(|m| m.project.clone()),
+            design_author: metadata.and_then(|m| m.author.clone()),
+            organization: metadata.and_then(|m| m.organization.clone()),
+            license: metadata.and_then(|m| m.license.clone()),
+            materials,
+            properties,
             format: info.as_ref().and_then(|i| i.format.clone()),
             thumbnail,
         };
@@ -786,8 +811,9 @@ impl Vault {
             tx.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM versions WHERE document_id = ?1", [doc], |r| r.get(0))?;
         tx.execute(
             "INSERT INTO versions (document_id, number, hash, size, comment, author, created_at, path,
-                                   name, part_number, revision, format, thumbnail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                   name, part_number, revision, format, thumbnail,
+                                   description, project, design_author, organization, license, materials, properties)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 doc,
                 number,
@@ -802,6 +828,13 @@ impl Vault {
                 version.revision,
                 version.format,
                 version.thumbnail,
+                version.description,
+                version.project,
+                version.design_author,
+                version.organization,
+                version.license,
+                materials_json,
+                properties_json,
             ],
         )?;
         if !keep_state {
@@ -856,7 +889,8 @@ impl Vault {
     fn all_latest(&self) -> Result<HashMap<String, Version>> {
         let mut stmt = self.db.prepare(
             "SELECT d.path, v.number, v.hash, v.size, v.comment, v.author, v.created_at, v.path,
-                    v.name, v.part_number, v.revision, v.format, v.thumbnail
+                    v.name, v.part_number, v.revision, v.format, v.thumbnail,
+                    v.description, v.project, v.design_author, v.organization, v.license, v.materials, v.properties
              FROM documents d JOIN versions v ON v.document_id = d.id
              WHERE v.number = (SELECT MAX(number) FROM versions WHERE document_id = d.id) AND d.deleted_at IS NULL",
         )?;
@@ -866,13 +900,23 @@ impl Vault {
 }
 
 const VERSION_SELECT: &str = "SELECT number, hash, size, comment, author, created_at, path,
-                                     name, part_number, revision, format, thumbnail FROM versions";
+                                     name, part_number, revision, format, thumbnail,
+                                     description, project, design_author, organization, license, materials, properties
+                              FROM versions";
 
 fn version_from_row(r: &rusqlite::Row) -> rusqlite::Result<Version> {
     version_from_row_at(r, 0)
 }
 
 fn version_from_row_at(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Version> {
+    let materials = r
+        .get::<_, Option<String>>(i + 17)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let properties = r
+        .get::<_, Option<String>>(i + 18)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     Ok(Version {
         number: r.get(i)?,
         hash: r.get(i + 1)?,
@@ -886,6 +930,13 @@ fn version_from_row_at(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Version>
         revision: r.get(i + 9)?,
         format: r.get(i + 10)?,
         thumbnail: r.get(i + 11)?,
+        description: r.get(i + 12)?,
+        project: r.get(i + 13)?,
+        design_author: r.get(i + 14)?,
+        organization: r.get(i + 15)?,
+        license: r.get(i + 16)?,
+        materials,
+        properties,
     })
 }
 
@@ -989,6 +1040,21 @@ fn migrate(db: &Connection) -> Result<()> {
                  PRIMARY KEY (document_id, version, name)
              );
              PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
+    if version < 6 {
+        // Additional design properties and assigned materials, indexed for search (also on servers).
+        db.execute_batch(
+            "BEGIN;
+             ALTER TABLE versions ADD COLUMN description TEXT;
+             ALTER TABLE versions ADD COLUMN project TEXT;
+             ALTER TABLE versions ADD COLUMN design_author TEXT;
+             ALTER TABLE versions ADD COLUMN organization TEXT;
+             ALTER TABLE versions ADD COLUMN license TEXT;
+             ALTER TABLE versions ADD COLUMN materials TEXT;
+             ALTER TABLE versions ADD COLUMN properties TEXT;
+             PRAGMA user_version = 6;
              COMMIT;",
         )?;
     }

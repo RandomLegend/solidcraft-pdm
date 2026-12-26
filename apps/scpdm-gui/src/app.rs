@@ -1124,17 +1124,35 @@ impl App {
                                 Some(i) => {
                                     let m = &i.metadata;
                                     fields.extend(
-                                        [&i.name, &m.part_number, &m.description, &m.project, &m.revision]
+                                        [&i.name, &m.part_number, &m.description, &m.project, &m.revision, &m.author, &m.organization, &m.license]
                                             .into_iter()
                                             .flatten()
                                             .map(String::as_str),
                                     );
+                                    fields.extend(i.materials.iter().map(String::as_str));
+                                    fields.extend(m.free_properties().map(|(_, v)| v));
                                 }
-                                None => fields.extend(
-                                    [latest.and_then(|v| v.name.as_deref()), latest.and_then(|v| v.part_number.as_deref())]
-                                        .into_iter()
-                                        .flatten(),
-                                ),
+                                None => {
+                                    if let Some(v) = latest {
+                                        fields.extend(
+                                            [
+                                                &v.name,
+                                                &v.part_number,
+                                                &v.description,
+                                                &v.project,
+                                                &v.revision,
+                                                &v.design_author,
+                                                &v.organization,
+                                                &v.license,
+                                            ]
+                                            .into_iter()
+                                            .flatten()
+                                            .map(String::as_str),
+                                        );
+                                        fields.extend(v.materials.iter().map(String::as_str));
+                                        fields.extend(v.properties.values().map(String::as_str));
+                                    }
+                                }
                             }
                         }
                         let hit = search.score(&Haystack { file_name, fields })?;

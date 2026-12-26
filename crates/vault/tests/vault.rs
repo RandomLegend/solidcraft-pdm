@@ -433,7 +433,7 @@ fn vaults_from_the_first_schema_are_upgraded() {
     // As the first version of the tool left it: no state, no releases, no settings.
     let db = rusqlite::Connection::open(dir.path().join(".pdm/vault.db")).unwrap();
     db.execute_batch(
-        "DROP TABLE release_files; ALTER TABLE documents DROP COLUMN deleted_at; ALTER TABLE documents DROP COLUMN deleted_by; ALTER TABLE documents DROP COLUMN deleted_from; DROP TABLE locks; DROP TABLE releases; DROP TABLE settings; ALTER TABLE documents DROP COLUMN state; PRAGMA user_version = 1;",
+        "ALTER TABLE versions DROP COLUMN description; ALTER TABLE versions DROP COLUMN project; ALTER TABLE versions DROP COLUMN design_author; ALTER TABLE versions DROP COLUMN organization; ALTER TABLE versions DROP COLUMN license; ALTER TABLE versions DROP COLUMN materials; ALTER TABLE versions DROP COLUMN properties; DROP TABLE release_files; ALTER TABLE documents DROP COLUMN deleted_at; ALTER TABLE documents DROP COLUMN deleted_by; ALTER TABLE documents DROP COLUMN deleted_from; DROP TABLE locks; DROP TABLE releases; DROP TABLE settings; ALTER TABLE documents DROP COLUMN state; PRAGMA user_version = 1;",
     )
     .unwrap();
     drop(db);
@@ -510,7 +510,7 @@ fn vaults_from_the_second_schema_get_locks() {
     vault.check_in(CASE, "v1").unwrap();
     drop(vault);
     let db = rusqlite::Connection::open(dir.path().join(".pdm/vault.db")).unwrap();
-    db.execute_batch("DROP TABLE release_files; ALTER TABLE documents DROP COLUMN deleted_at; ALTER TABLE documents DROP COLUMN deleted_by; ALTER TABLE documents DROP COLUMN deleted_from; DROP TABLE locks; PRAGMA user_version = 2;").unwrap();
+    db.execute_batch("ALTER TABLE versions DROP COLUMN description; ALTER TABLE versions DROP COLUMN project; ALTER TABLE versions DROP COLUMN design_author; ALTER TABLE versions DROP COLUMN organization; ALTER TABLE versions DROP COLUMN license; ALTER TABLE versions DROP COLUMN materials; ALTER TABLE versions DROP COLUMN properties; DROP TABLE release_files; ALTER TABLE documents DROP COLUMN deleted_at; ALTER TABLE documents DROP COLUMN deleted_by; ALTER TABLE documents DROP COLUMN deleted_from; DROP TABLE locks; PRAGMA user_version = 2;").unwrap();
     drop(db);
     let mut vault = Vault::open(dir.path()).unwrap();
     assert_eq!(vault.lock(CASE, "anna").unwrap().user, "anna");
@@ -1045,4 +1045,81 @@ fn solidcraft_065_finds_the_links_the_pdm_brought_up_to_date_current() {
         assert!(changed.is_empty(), "{design}: SolidCraft shows {changed:?} as changed");
         assert_eq!(report[1]["updated"], serde_json::json!([]), "{design}: Update Links still had work: {}", report[1]);
     }
+}
+
+#[test]
+fn check_in_indexes_and_updates_extended_metadata() {
+    let (dir, mut vault) = setup();
+    let v1_json = r#"{
+        "format": "solidcraft/92",
+        "name": "Bracket",
+        "metadata": {
+            "part_number": "BRK-1",
+            "revision": "A",
+            "description": "Wall mounting bracket",
+            "project": "Frame",
+            "author": "Ada",
+            "organization": "Acme",
+            "license": "MIT",
+            "step.properties": {
+                "material": "6061-T6",
+                "finish": "Anodized"
+            }
+        },
+        "materials": {
+            "Body1": "Aluminum 6061"
+        }
+    }"#;
+    fs::write(dir.path().join("enclosure/bracket.sc"), v1_json).unwrap();
+    let v1 = vault.check_in("enclosure/bracket.sc", "v1").unwrap();
+    assert_eq!(v1.description.as_deref(), Some("Wall mounting bracket"));
+    assert_eq!(v1.project.as_deref(), Some("Frame"));
+    assert_eq!(v1.design_author.as_deref(), Some("Ada"));
+    assert_eq!(v1.organization.as_deref(), Some("Acme"));
+    assert_eq!(v1.license.as_deref(), Some("MIT"));
+    assert_eq!(v1.materials, ["Aluminum 6061"]);
+    assert_eq!(v1.properties.get("material").map(String::as_str), Some("6061-T6"));
+    assert_eq!(v1.properties.get("finish").map(String::as_str), Some("Anodized"));
+
+    let v2_json = r#"{
+        "format": "solidcraft/92",
+        "name": "Bracket",
+        "metadata": {
+            "part_number": "BRK-1",
+            "revision": "B",
+            "description": "Heavy duty steel bracket",
+            "project": "Frame v2",
+            "step.properties": {
+                "material": "304 Stainless"
+            }
+        },
+        "materials": {
+            "Body1": "Steel 304"
+        }
+    }"#;
+    fs::write(dir.path().join("enclosure/bracket.sc"), v2_json).unwrap();
+    vault.check_in("enclosure/bracket.sc", "v2").unwrap();
+
+    let history = vault.history("enclosure/bracket.sc").unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].description.as_deref(), Some("Heavy duty steel bracket"));
+    assert_eq!(history[0].project.as_deref(), Some("Frame v2"));
+    assert_eq!(history[0].design_author, None);
+    assert_eq!(history[0].materials, ["Steel 304"]);
+    assert_eq!(history[0].properties.get("material").map(String::as_str), Some("304 Stainless"));
+    assert_eq!(history[1].materials, ["Aluminum 6061"]);
+
+    // Schema 5 vaults upgrade cleanly and keep older rows readable with empty extended metadata.
+    drop(vault);
+    let db = rusqlite::Connection::open(dir.path().join(".pdm/vault.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE versions DROP COLUMN description; ALTER TABLE versions DROP COLUMN project; ALTER TABLE versions DROP COLUMN design_author; ALTER TABLE versions DROP COLUMN organization; ALTER TABLE versions DROP COLUMN license; ALTER TABLE versions DROP COLUMN materials; ALTER TABLE versions DROP COLUMN properties; PRAGMA user_version = 5;",
+    )
+    .unwrap();
+    drop(db);
+    let vault = Vault::open(dir.path()).unwrap();
+    let upgraded = vault.history("enclosure/bracket.sc").unwrap();
+    assert_eq!(upgraded.len(), 2);
+    assert!(upgraded[0].materials.is_empty());
+    assert!(upgraded[0].properties.is_empty());
 }

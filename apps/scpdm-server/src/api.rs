@@ -470,6 +470,13 @@ pub fn version_info(v: vault::Version) -> VersionInfo {
         name: v.name,
         part_number: v.part_number,
         revision: v.revision,
+        description: v.description,
+        project: v.project,
+        design_author: v.design_author,
+        organization: v.organization,
+        license: v.license,
+        materials: v.materials,
+        properties: v.properties,
         format: v.format,
         thumbnail: v.thumbnail,
     }
