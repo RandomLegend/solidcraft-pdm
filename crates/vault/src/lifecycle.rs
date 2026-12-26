@@ -178,22 +178,38 @@ impl Vault {
     /// Records the stored object `hash` as a production file of the release that is `version`
     /// of `path` (a server: uploaded before).
     pub fn attach_release_file(&mut self, path: &str, version: u32, name: &str, hash: &str) -> Result<ReleaseFile> {
+        let mut attached = self.attach_release_files(path, version, &[(name, hash)])?;
+        Ok(attached.pop().expect("one file attached"))
+    }
+
+    /// Records several stored objects as production files of the release that is `version` of
+    /// `path` in one transaction, so a bad entry leaves nothing partially written.
+    pub fn attach_release_files(&mut self, path: &str, version: u32, files: &[(&str, &str)]) -> Result<Vec<ReleaseFile>> {
         let doc = self.document_id(path)?.ok_or_else(|| Error::NotTracked(path.to_owned()))?;
         if !self.lifecycle(path)?.releases.iter().any(|r| r.version == version) {
             return Err(Error::NotReleased(format!("{path} v{version}")));
         }
-        if !is_file_name(name) {
-            return Err(Error::InvalidPath(name.to_owned()));
+        let mut ready = Vec::with_capacity(files.len());
+        for &(name, hash) in files {
+            if !is_file_name(name) {
+                return Err(Error::InvalidPath(name.to_owned()));
+            }
+            if !self.has_object(hash) {
+                return Err(Error::Corrupt(format!("no object {hash}")));
+            }
+            let size = self.object_size(hash)?;
+            ready.push(ReleaseFile { name: name.to_owned(), hash: hash.to_owned(), size });
         }
-        if !self.has_object(hash) {
-            return Err(Error::Corrupt(format!("no object {hash}")));
+        let now = crate::now();
+        let tx = self.db.transaction()?;
+        for file in &ready {
+            tx.execute(
+                "INSERT OR REPLACE INTO release_files (document_id, version, name, hash, size, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![doc, version, file.name, file.hash, file.size as i64, now],
+            )?;
         }
-        let size = self.object_size(hash)?;
-        self.db.execute(
-            "INSERT OR REPLACE INTO release_files (document_id, version, name, hash, size, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![doc, version, name, hash, size as i64, crate::now()],
-        )?;
-        Ok(ReleaseFile { name: name.to_owned(), hash: hash.to_owned(), size })
+        tx.commit()?;
+        Ok(ready)
     }
 
     /// A release file's bytes.
