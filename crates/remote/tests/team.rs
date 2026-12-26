@@ -469,3 +469,28 @@ fn the_server_changes_a_signed_design_only_when_asked_to() {
     let done = t.anna.move_file_with("parts/bracket.sc", "parts/old/bracket.sc", protocol::Signed::Refuse).unwrap();
     assert_eq!(done.updated, ["asm/bench.sc"]);
 }
+
+#[test]
+fn move_validates_source_path_and_file_kind() {
+    let t = team();
+    let anna = login(&t.url, "anna", "anna-password");
+
+    for bad in ["../../server.db", ".pdm/vault.db", "../workshop/parts/lid.solidcraft"] {
+        let err = anna
+            .act("workshop", &Action::Move { from: bad.into(), to: "moved.png".into(), signed: Default::default() })
+            .unwrap_err();
+        assert_eq!(err.code(), Some(ErrorCode::Invalid), "{bad}: {err}");
+    }
+
+    // A design cannot be renamed to a non-design extension.
+    let err = anna
+        .act("workshop", &Action::Move { from: LID.into(), to: "parts/lid.png".into(), signed: Default::default() })
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Invalid), "{err}");
+
+    // Untracked non-image files cannot be moved.
+    let err = anna
+        .act("workshop", &Action::Move { from: "notes.txt".into(), to: "other.txt".into(), signed: Default::default() })
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NotFound), "{err}");
+}
