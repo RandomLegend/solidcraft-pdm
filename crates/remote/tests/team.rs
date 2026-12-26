@@ -469,3 +469,54 @@ fn the_server_changes_a_signed_design_only_when_asked_to() {
     let done = t.anna.move_file_with("parts/bracket.sc", "parts/old/bracket.sc", protocol::Signed::Refuse).unwrap();
     assert_eq!(done.updated, ["asm/bench.sc"]);
 }
+
+#[test]
+fn revise_and_obsolete_respect_check_out_locks() {
+    let mut t = team();
+    t.anna
+        .act_on_design(LID, Action::Release { path: LID.into(), revision: "A".into(), note: String::new(), signed: Default::default() })
+        .unwrap();
+    t.ben.get(LID).unwrap();
+    t.ben.checkout(LID).unwrap();
+
+    // Anna cannot revise or mark obsolete while Ben holds the check-out.
+    assert_eq!(t.anna.act(Action::Revise { path: LID.into() }).unwrap_err().code(), Some(ErrorCode::Locked));
+    assert_eq!(t.anna.act(Action::Obsolete { path: LID.into(), obsolete: true }).unwrap_err().code(), Some(ErrorCode::Locked));
+
+    // Ben (the holder) can still change its lifecycle state.
+    t.ben.act(Action::Revise { path: LID.into() }).unwrap();
+    t.ben.act(Action::Obsolete { path: LID.into(), obsolete: true }).unwrap();
+}
+
+#[test]
+fn release_files_batch_is_atomic() {
+    let mut t = team();
+    let release = t
+        .anna
+        .act_on_design(LID, Action::Release { path: LID.into(), revision: "A".into(), note: String::new(), signed: Default::default() })
+        .unwrap()
+        .release
+        .unwrap();
+    let anna = login(&t.url, "anna", "anna-password");
+    let hash = anna.upload("workshop", b"STEP data").unwrap();
+
+    // Second entry has an invalid name: the whole batch fails and leaves no partial files attached.
+    let err = anna
+        .act(
+            "workshop",
+            &Action::ReleaseFiles {
+                path: LID.into(),
+                version: release.version,
+                files: vec![
+                    protocol::ReleaseFileInfo { name: "lid-A.step".into(), hash: hash.clone(), size: 0 },
+                    protocol::ReleaseFileInfo { name: "../bad.step".into(), hash, size: 0 },
+                ],
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Invalid));
+
+    let tree = anna.tree("workshop", None).unwrap();
+    let lid = tree.designs.iter().find(|d| d.path == LID).unwrap();
+    assert!(lid.release.as_ref().unwrap().files.is_empty(), "no partial release files attached");
+}

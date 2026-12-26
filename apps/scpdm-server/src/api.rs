@@ -394,10 +394,12 @@ fn apply(vault: &mut Vault, user: &User, action: Action) -> Reply<Done> {
             Ok(Done { version, release: Some(release_info(release)), updated, left_signed, ..Done::default() })
         }
         Action::Revise { path } => {
+            not_checked_out_by_others(vault, &path, user, "")?;
             vault.revise(&path)?;
             Ok(Done::default())
         }
         Action::Obsolete { path, obsolete } => {
+            not_checked_out_by_others(vault, &path, user, "")?;
             vault.set_obsolete(&path, obsolete)?;
             Ok(Done::default())
         }
@@ -443,8 +445,9 @@ fn apply(vault: &mut Vault, user: &User, action: Action) -> Reply<Done> {
                 if !vault.has_object(&file.hash) {
                     return Err(fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, format!("upload {} first", file.hash)));
                 }
-                vault.attach_release_file(&path, version, &file.name, &file.hash)?;
             }
+            let pairs: Vec<(&str, &str)> = files.iter().map(|f| (f.name.as_str(), f.hash.as_str())).collect();
+            vault.attach_release_files(&path, version, &pairs)?;
             let release = vault.lifecycle(&path)?.releases.into_iter().find(|r| r.version == version).map(release_info);
             Ok(Done { release, ..Done::default() })
         }
