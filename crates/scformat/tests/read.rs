@@ -640,3 +640,31 @@ fn solidcraft_065_content_fingerprints_match_solidcraft() {
     }
     assert_eq!(checked, 6);
 }
+
+#[test]
+fn reads_assigned_materials_and_free_properties() {
+    let pi = scformat::read_file(fixture("json-pi-case.solidcraft")).unwrap();
+    assert_eq!(pi.materials, ["PETG"]);
+
+    let json = br#"{
+        "format": "solidcraft/92",
+        "name": "Bracket",
+        "metadata": {
+            "part_number": "BRK-1",
+            "step.properties": {
+                "material": "6061-T6",
+                "finish": "Anodized",
+                "empty": "   "
+            }
+        },
+        "materials": {
+            "Body2": "Steel 304",
+            "Body1": "Aluminum 6061",
+            "Body3": "Steel 304"
+        }
+    }"#;
+    let info = scformat::read(Cursor::new(json)).unwrap();
+    assert_eq!(info.materials, ["Aluminum 6061", "Steel 304"]);
+    let free: Vec<(&str, &str)> = info.metadata.free_properties().collect();
+    assert_eq!(free, [("material", "6061-T6"), ("finish", "Anodized")]);
+}

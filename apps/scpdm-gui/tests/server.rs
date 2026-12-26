@@ -248,3 +248,22 @@ fn deleting_on_a_server_vault_goes_to_the_server() {
     assert!(h.query_by_label("pi4-case").is_none());
     h.get_by_label_contains("an administrator can restore it");
 }
+
+#[test]
+fn search_finds_undownloaded_server_designs_by_material() {
+    let s = setup();
+    let mut h = open(&s.anna_root);
+    assert!(!s.anna_root.join(CASE).exists(), "not downloaded yet");
+
+    // `json-pi-case.solidcraft` assigns PETG in `materials`.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    h.run_steps(2);
+    h.event(egui::Event::Text("PETG".into()));
+    h.run_steps(2);
+    h.get_by_label("pi4-case");
+
+    // Non-matching material hides it.
+    h.event(egui::Event::Text("titanium".into()));
+    h.run_steps(2);
+    assert!(h.query_by_label("pi4-case").is_none());
+}

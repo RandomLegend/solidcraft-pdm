@@ -158,6 +158,20 @@ impl Metadata {
         self.extensions.keys().filter(|k| k.contains('.') && !k.starts_with("step."))
     }
 
+    /// Free design properties (`step.properties`: material grade, finish, supplier…), as non-empty
+    /// text pairs.
+    pub fn free_properties(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.extensions
+            .get(FREE_PROPERTIES)
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| {
+                let value = v.as_str()?.trim();
+                (!value.is_empty()).then_some((k.as_str(), value))
+            })
+    }
+
     /// The bill of materials type: normal when missing, or a word this crate doesn't know (as
     /// SolidCraft reads a newer build's type).
     pub fn bom_type(&self) -> BomType {
@@ -498,6 +512,8 @@ pub struct DesignInfo {
     pub name: Option<String>,
     pub units: Option<String>,
     pub metadata: Metadata,
+    /// Distinct material names assigned to bodies in the design, sorted.
+    pub materials: Vec<String>,
     pub feature_count: usize,
     pub param_count: usize,
     pub components: Vec<Component>,
@@ -933,6 +949,7 @@ impl RawDrawing {
             name: self.name,
             units: None,
             metadata,
+            materials: Vec::new(),
             feature_count: 0,
             param_count: 0,
             components: Vec::new(),
@@ -960,6 +977,9 @@ struct RawDocument {
     units: Option<String>,
     #[serde(default)]
     metadata: BTreeMap<String, serde_json::Value>,
+    /// Body/part material assignments (`body_name -> material_name`).
+    #[serde(default)]
+    materials: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     features: Vec<IgnoredAny>,
     #[serde(default)]
@@ -1032,6 +1052,13 @@ impl RawDocument {
             .filter_map(|d| serde_json::from_value::<RawDrawing>(d).ok().and_then(RawDrawing::into_drawing))
             .collect();
         let standard_parts = self.parts.into_iter().filter_map(|(id, p)| Some((id.parse().ok()?, p))).collect();
+        let materials: Vec<String> = self
+            .materials
+            .into_values()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         DesignInfo {
             kind: Kind::Design,
             encoding,
@@ -1039,6 +1066,7 @@ impl RawDocument {
             name: self.name,
             units: self.units,
             metadata: Metadata::from_map(self.metadata),
+            materials,
             feature_count: self.features.len(),
             param_count: self.params.len(),
             components: self.components,

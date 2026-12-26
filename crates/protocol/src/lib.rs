@@ -16,6 +16,8 @@
 //! | `GET`/`HEAD`/`PUT /api/vaults/{v}/objects/{sha256}` | an object's bytes (the server checks the hash) |
 //! | `POST /api/vaults/{v}/{action}` | an [`Action`] → [`Done`] |
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Changes whenever a change to the API would break an older client or server.
@@ -81,6 +83,20 @@ pub struct VersionInfo {
     pub name: Option<String>,
     pub part_number: Option<String>,
     pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materials: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
     pub format: Option<String>,
     pub thumbnail: Option<String>,
 }

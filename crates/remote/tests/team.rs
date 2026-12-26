@@ -469,3 +469,72 @@ fn the_server_changes_a_signed_design_only_when_asked_to() {
     let done = t.anna.move_file_with("parts/bracket.sc", "parts/old/bracket.sc", protocol::Signed::Refuse).unwrap();
     assert_eq!(done.updated, ["asm/bench.sc"]);
 }
+
+#[test]
+fn server_tree_and_history_expose_extended_metadata() {
+    let mut t = team();
+    let v1_json = r#"{
+        "format": "solidcraft/92",
+        "name": "Motor mount",
+        "metadata": {
+            "part_number": "MM-100",
+            "revision": "A",
+            "description": "CNC milled bracket",
+            "project": "Gantry",
+            "author": "Ada",
+            "organization": "Acme",
+            "license": "MIT",
+            "step.properties": {
+                "material": "6061-T6",
+                "finish": "Clear anodized"
+            }
+        },
+        "materials": {
+            "Body1": "Aluminum 6061"
+        }
+    }"#;
+    write(&t.anna, "parts/mount.sc", v1_json);
+    t.anna.add("parts/mount.sc", "Initial mount").unwrap();
+
+    // Ben has not downloaded mount.sc yet, but receives all indexed metadata in the server tree.
+    let ben = login(&t.url, "ben", "ben-password");
+    let tree = ben.tree("workshop", None).unwrap();
+    let mount = tree.designs.iter().find(|d| d.path == "parts/mount.sc").unwrap();
+    assert_eq!(mount.latest.description.as_deref(), Some("CNC milled bracket"));
+    assert_eq!(mount.latest.project.as_deref(), Some("Gantry"));
+    assert_eq!(mount.latest.design_author.as_deref(), Some("Ada"));
+    assert_eq!(mount.latest.organization.as_deref(), Some("Acme"));
+    assert_eq!(mount.latest.license.as_deref(), Some("MIT"));
+    assert_eq!(mount.latest.materials, ["Aluminum 6061"]);
+    assert_eq!(mount.latest.properties.get("material").map(String::as_str), Some("6061-T6"));
+    assert_eq!(mount.latest.properties.get("finish").map(String::as_str), Some("Clear anodized"));
+
+    // Updating the design and checking in v2 updates the indexed metadata.
+    t.anna.checkout("parts/mount.sc").unwrap();
+    let v2_json = r#"{
+        "format": "solidcraft/92",
+        "name": "Motor mount",
+        "metadata": {
+            "part_number": "MM-100",
+            "revision": "B",
+            "description": "Laser cut steel bracket",
+            "project": "Gantry v2",
+            "step.properties": {
+                "material": "304 Stainless"
+            }
+        },
+        "materials": {
+            "Body1": "Steel 304"
+        }
+    }"#;
+    write(&t.anna, "parts/mount.sc", v2_json);
+    t.anna.checkin("parts/mount.sc", "Switch to stainless", false).unwrap();
+
+    let history = ben.history("workshop", "parts/mount.sc").unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].description.as_deref(), Some("Laser cut steel bracket"));
+    assert_eq!(history[0].project.as_deref(), Some("Gantry v2"));
+    assert_eq!(history[0].materials, ["Steel 304"]);
+    assert_eq!(history[0].properties.get("material").map(String::as_str), Some("304 Stainless"));
+    assert_eq!(history[1].materials, ["Aluminum 6061"]);
+}
